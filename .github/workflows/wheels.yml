@@ -37,13 +37,14 @@ jobs:
           name: wheels-${{ matrix.os }}
           path: wheelhouse/*.whl
 
-  # macOS on its own: GitHub's macOS arm64 runners are often unavailable (the job is cancelled
-  # without starting). On pushes that does not fail the run or skip the NumPy 1 test; a release
-  # still needs it, since publish depends on it.
+  # macOS on its own: GitHub's hosted macOS runners are often unavailable, and a job cancelled
+  # before it starts makes the whole run fail even with continue-on-error. So pushes and pull
+  # requests skip it (their runs stay green); a release or a manual run (workflow_dispatch) builds
+  # it, and publish depends on it.
   wheels-macos:
-    name: Wheels on macos-15
-    runs-on: macos-15
-    continue-on-error: ${{ github.event_name != 'release' }}
+    name: Wheels on macOS
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: pypa/cibuildwheel@v4.3.5
@@ -60,7 +61,7 @@ jobs:
           CIBW_TEST_COMMAND: python {project}/.github/scripts/smoke_test.py
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-macos-15
+          name: wheels-macos
           path: wheelhouse/*.whl
 
   numpy1:
