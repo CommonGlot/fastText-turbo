@@ -1,11 +1,10 @@
 name: Wheels
 
-# Wheels are built and tested on every push. Publishing a GitHub release
-# (like GlotScript's upload-to-pip workflow) also uploads them to PyPI.
+# The full build (wheels for every platform and Python version, tested) runs only when started by
+# hand (Actions > Wheels > Run workflow) and when a GitHub release is published; a release also
+# uploads the wheels to PyPI. Pushes and pull requests do not trigger it: run it once in a while and
+# before every release, and fix what it finds.
 on:
-  push:
-    branches: [main]
-  pull_request:
   release:
     types: [published]
   workflow_dispatch:
@@ -37,13 +36,10 @@ jobs:
           name: wheels-${{ matrix.os }}
           path: wheelhouse/*.whl
 
-  # macOS on its own: GitHub's hosted macOS runners are often unavailable, and a job cancelled
-  # before it starts makes the whole run fail even with continue-on-error. So pushes and pull
-  # requests skip it (their runs stay green); a release or a manual run (workflow_dispatch) builds
-  # it, and publish depends on it.
+  # macOS on its own job: GitHub's hosted macOS runners are sometimes unavailable (the job is then
+  # cancelled before it starts); re-run it, publishing waits for it.
   wheels-macos:
     name: Wheels on macOS
-    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
