@@ -143,6 +143,14 @@ class HierarchicalSoftmaxLoss : public BinaryLogisticLoss {
       std::shared_ptr<Matrix>& wo,
       const std::vector<int64_t>& counts);
   ~HierarchicalSoftmaxLoss() noexcept override = default;
+  // For each label: the internal nodes (rows of the output matrix) from the
+  // label up to the root, and the binary code at each of them.
+  const std::vector<std::vector<int32_t>>& paths() const {
+    return paths_;
+  }
+  const std::vector<std::vector<bool>>& codes() const {
+    return codes_;
+  }
   real forward(
       const std::vector<int32_t>& targets,
       int32_t targetIndex,

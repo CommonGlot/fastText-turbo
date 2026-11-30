@@ -818,6 +818,14 @@ void FastText::train(const Args& args, const TrainCallback& callback) {
   startThreads(callback);
 }
 
+std::pair<std::vector<std::vector<int32_t>>, std::vector<std::vector<bool>>>
+FastText::hierarchicalSoftmaxTree() const {
+  std::shared_ptr<Matrix> out = std::make_shared<DenseMatrix>(
+      args_->model == model_name::sup ? dict_->nlabels() : dict_->nwords(), 1);
+  HierarchicalSoftmaxLoss hs(out, getTargetCounts());
+  return {hs.paths(), hs.codes()};
+}
+
 void FastText::prepareTraining(const Args& args) {
   if (!(args.cropProb >= 0.0 && args.cropProb <= 1.0) ||
       !(args.normProb >= 0.0 && args.normProb <= 1.0)) {

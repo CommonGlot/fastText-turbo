@@ -41,12 +41,15 @@ same `import fasttext`, command line and model files, and:
 
 - **Training with PyTorch** (optional, `pip install fasttext-turbo[gpu]`):
   `fasttext.train_supervised_torch(...)` takes the arguments of `train_supervised` plus `device`
-  (`"cuda"`, `"mps"`, `"cpu"`), `batch_size`, `workers`, `output_lr_scale` and `row_update`, and returns an
+  (`"cuda"`, `"mps"`, `"cpu"`, a list of devices or `"cuda:all"`), `batch_size`, `workers`,
+  `output_lr_scale`, `row_update` and `sync_every`, and returns an
   ordinary fastText model: the dictionary, the examples (tokens, n-gram ids, crops, normalization, target
   labels) and the saved file all come from the C++ library, so the model loads in fastText-turbo and in
   original fastText. On a 10-label test with 600k training lines it reached P@1 0.809 against 0.813 for the
-  C++ trainer at batch sizes 256–4096. The C++ trainer (`train_supervised`, `fasttext supervised`) is
-  unchanged and stays the fastest on CPU. Softmax loss for now.
+  C++ trainer at batch sizes 256–4096; with batch 1024, softmax 0.813 (C++ 0.812), hierarchical softmax 0.755
+  (0.742), one-vs-all 0.813 (0.804). Several devices train copies of the model on their share of the data and
+  average them every `sync_every` updates (local SGD). The C++ trainer (`train_supervised`,
+  `fasttext supervised`) is unchanged and stays the fastest on CPU. Losses: softmax, hs, ova.
 
 These training options are off by default and are not stored in the model.
 How it works and full benchmarks:

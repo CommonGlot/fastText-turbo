@@ -1,25 +1,32 @@
-# Supervised training with PyTorch (GPU, Apple MPS or CPU) that writes ordinary fastText models.
+# Supervised training with PyTorch (GPUs, Apple MPS or CPU) that writes ordinary fastText models.
 #
 #   model = fasttext.train_supervised_torch(input="train.txt", dim=96, epoch=2, lr=0.8, minn=2, maxn=5,
 #                                           bucket=2000000, minCount=20000, crop=[...], device="cuda")
 #   model.save_model("model.bin")      # a normal .bin: loads in fastText-turbo and in original fastText
 #
-# Same arguments as train_supervised, plus device, batch_size, workers and output_lr_scale. Everything that defines
-# the model comes from the C++ library, so a PyTorch-trained model is an ordinary fastText model:
+# Same arguments as train_supervised, plus device, batch_size, workers, output_lr_scale, row_update and sync_every.
+# Everything that defines the model comes from the C++ library, so a PyTorch-trained model is an ordinary fastText
+# model:
 # - the dictionary, the initial input matrix and the argument checks come from FastText::prepareTraining (as train()),
 # - the examples come from C++ TrainFeed workers that read the file as train()'s threads do: the same tokenizer,
 #   word/character/word n-gram ids, crop and normalization augmentation, and choice of the target label,
+# - the hierarchical-softmax tree is the library's own (built from the same label counts),
 # - the trained matrices go back into the C++ model (setMatrices), so predict, test, quantize and save_model are the
 #   library's own.
 #
-# Training follows fastText's supervised SGD: hidden = mean of the input rows, softmax over all labels, learning rate
-# lr * (1 - progress) with progress counted in tokens (epoch x the tokens of the file). fastText updates after every
-# example; here an update covers a batch: every input row gets the sum of its examples' gradients (each example is
-# one SGD step for the few rows it touches, as in fastText), and the output matrix gets the batch's summed gradient
-# times output_lr_scale (default 1 / sqrt(batch_size); 1 / batch_size is the batch mean).
+# Training follows fastText's supervised SGD: hidden = mean of the input rows; loss softmax over all labels,
+# hierarchical softmax (binary logistic losses along the label's path in the tree) or one-vs-all (a binary logistic
+# loss for every label); learning rate lr * (1 - progress), progress counted in tokens (epoch x the tokens of the
+# file). fastText updates after every example; here an update covers a batch: every input row gets the mean of the
+# gradients of its occurrences in the batch (row_update="mean"; "sum" = one fastText step per occurrence, all from
+# the same weights), and the output matrix gets the batch's summed gradient times output_lr_scale (default
+# 1 / sqrt(batch_size)).
 #
-# Losses: softmax (for now; hierarchical softmax and one-vs-all are planned). PyTorch is needed only here:
-# pip install fasttext-turbo[gpu].
+# Several devices (device=["cuda:0", "cuda:1", ...] or "cuda:all"): local SGD. Each device trains a copy of the model
+# on its share of the examples; every sync_every updates the copies are averaged. The learning-rate schedule counts
+# the tokens of all devices.
+#
+# PyTorch is needed only here: pip install fasttext-turbo[gpu].
 
 import math
 import queue
@@ -30,8 +37,6 @@ import numpy as np
 
 from . import FastText as _ft
 
-_STOP = object()
-
 
 def _torch():
     try:
@@ -41,120 +46,224 @@ def _torch():
     return torch
 
 
-def _device(torch, device):
+def _devices(torch, device):
+    if isinstance(device, (list, tuple)):
+        return [torch.device(d) for d in device]
+    if device == "cuda:all":
+        n = torch.cuda.device_count()
+        if n == 0:
+            raise ValueError("device='cuda:all' but no CUDA device is available")
+        return [torch.device("cuda", i) for i in range(n)]
     if device not in (None, "auto"):
-        return torch.device(device)
+        return [torch.device(device)]
     if torch.cuda.is_available():
-        return torch.device("cuda")
+        return [torch.device("cuda")]
     # sparse gradients (one row per feature) are not supported on MPS; the CPU is faster for them there
-    return torch.device("cpu")
+    return [torch.device("cpu")]
+
+
+class _Replica:
+    """One copy of the model on one device, and its update step."""
+
+    def __init__(self, torch, dev, inp, out, loss, tree):
+        self.torch, self.dev, self.loss = torch, dev, loss
+        self.emb = torch.nn.EmbeddingBag.from_pretrained(
+            torch.from_numpy(inp.copy()), freeze=False, mode="mean", sparse=True).to(dev)
+        self.W = torch.nn.Parameter(torch.from_numpy(out.copy()).to(dev))
+        if loss == "hs":
+            paths, codes = tree
+            depth = max((len(p) for p in paths), default=0)
+            n = len(paths)
+            P = np.zeros((n, max(depth, 1)), dtype=np.int64)
+            C = np.zeros((n, max(depth, 1)), dtype=np.float32)
+            M = np.zeros((n, max(depth, 1)), dtype=np.float32)
+            for i, (p, c) in enumerate(zip(paths, codes)):
+                P[i, :len(p)] = p
+                C[i, :len(c)] = c
+                M[i, :len(p)] = 1.0
+            self.P, self.C, self.M = (torch.from_numpy(x).to(dev) for x in (P, C, M))
+
+    def step(self, batch, lr, scale, row_update):
+        torch, F = self.torch, self.torch.nn.functional
+        ids, offsets, targets, target_offsets, _ = batch
+        dev = self.dev
+        ids_t = torch.from_numpy(ids.astype(np.int64)).to(dev, non_blocking=True)
+        off_t = torch.from_numpy(offsets).to(dev, non_blocking=True)
+        h = self.emb(ids_t, off_t)
+        b = len(offsets)
+        if self.loss == "softmax":
+            y = torch.from_numpy(targets.astype(np.int64)).to(dev, non_blocking=True)
+            loss = F.cross_entropy(h @ self.W.t(), y, reduction="sum")
+        elif self.loss == "hs":
+            y = torch.from_numpy(targets.astype(np.int64)).to(dev, non_blocking=True)
+            nodes, codes, mask = self.P[y], self.C[y], self.M[y]
+            logits = (self.W[nodes] * h.unsqueeze(1)).sum(-1)
+            loss = F.binary_cross_entropy_with_logits(logits, codes, weight=mask, reduction="sum")
+        else:  # ova: every label is a binary problem; the line's labels are the positives
+            counts = np.diff(np.append(target_offsets, len(targets)))
+            rows = torch.from_numpy(np.repeat(np.arange(b), counts)).to(dev)
+            cols = torch.from_numpy(targets.astype(np.int64)).to(dev)
+            Y = torch.zeros((b, self.W.shape[0]), device=dev)
+            Y[rows, cols] = 1.0
+            loss = F.binary_cross_entropy_with_logits(h @ self.W.t(), Y, reduction="sum")
+        self.emb.weight.grad = None
+        self.W.grad = None
+        loss.backward()
+        with torch.no_grad():
+            g = self.emb.weight.grad.coalesce()
+            rows, vals = g.indices()[0], g.values()
+            if row_update == "mean":
+                cnt = torch.bincount(ids_t, minlength=self.emb.weight.shape[0])[rows]
+                vals = vals / cnt.unsqueeze(1).to(vals.dtype)
+            self.emb.weight.index_add_(0, rows, vals, alpha=-lr)
+            self.W.add_(self.W.grad, alpha=-lr * scale)
+        return loss.detach(), b
+
+
+def _average(torch, replicas):
+    """Set every replica's weights to the mean of all replicas (on the first replica's device)."""
+    with torch.no_grad():
+        for get in (lambda r: r.emb.weight, lambda r: r.W):
+            acc = get(replicas[0]).detach().clone()
+            for r in replicas[1:]:
+                acc += get(r).detach().to(acc.device)
+            acc /= len(replicas)
+            for r in replicas:
+                get(r).copy_(acc.to(r.dev))
 
 
 def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, output_lr_scale=None,
-                           row_update="mean", **kwargs):
+                           row_update="mean", sync_every=200, **kwargs):
     """Train a supervised model with PyTorch and return it as a fastText model.
 
-    Takes the arguments of train_supervised (input, lr, dim, epoch, minCount, minn, maxn, wordNgrams, bucket, loss,
-    label, seed, thread, verbose, crop, crop_prob, ..., norm_prob) plus:
-      device: "cuda", "cuda:1", "mps", "cpu" or None (CUDA if available, else CPU),
-      batch_size: examples per update (default 1024),
+    Takes the arguments of train_supervised (input, lr, dim, epoch, minCount, minn, maxn, wordNgrams, bucket,
+    loss = softmax | hs | ova, label, seed, thread, verbose, crop, crop_prob, ..., norm_prob) plus:
+      device: "cuda", "cuda:1", "mps", "cpu", a list of devices, "cuda:all" (every GPU), or None (CUDA if available,
+        else CPU),
+      batch_size: examples per update and device (default 1024),
       workers: C++ threads reading examples (default: `thread`),
       output_lr_scale: factor on the output matrix's summed batch gradient (default 1 / sqrt(batch_size)),
       row_update: "mean" (default): an input row gets the mean of the gradients of its occurrences in the batch,
         so a row used once is updated as by fastText and a row in every example (</s>, frequent words) cannot
-        overshoot; "sum": the sum, i.e. one fastText step per occurrence, all from the same weights.
+        overshoot; "sum": the sum, i.e. one fastText step per occurrence, all from the same weights,
+      sync_every: with several devices, updates per device between two averages of the copies (default 200).
     """
     torch = _torch()
     args, manually_set = _ft.read_args(kargs, kwargs, _ft.supervised_arg_names, _ft.supervised_default)
     if args.get("autotuneValidationFile"):
         raise ValueError("autotune is not supported by train_supervised_torch")
     a = _ft._build_args(args, manually_set)
-    if a.loss != _ft.loss_name.softmax:
-        raise NotImplementedError("train_supervised_torch supports loss='softmax' for now")
+    losses = {_ft.loss_name.softmax: "softmax", _ft.loss_name.hs: "hs", _ft.loss_name.ova: "ova"}
+    if a.loss not in losses:
+        raise NotImplementedError("train_supervised_torch supports loss='softmax', 'hs' and 'ova'")
+    loss = losses[a.loss]
     if batch_size < 1:
         raise ValueError("batch_size must be >= 1")
     if row_update not in ("mean", "sum"):
         raise ValueError('row_update must be "mean" or "sum"')
+    if sync_every < 1:
+        raise ValueError("sync_every must be >= 1")
     ft = _ft._FastText(args=a)
     ft.f.prepareTraining(a)
     a = ft.f.getArgs()
     ntokens = ft.f.trainingTokens()
     total = a.epoch * ntokens
-    dev = _device(torch, device)
+    devs = _devices(torch, device)
     scale = (1.0 / math.sqrt(batch_size)) if output_lr_scale is None else float(output_lr_scale)
     torch.manual_seed(a.seed)
 
     inp = np.array(ft.f.getInputMatrix(), copy=True)  # fastText's own initialization (uniform +-1/dim)
     out = np.array(ft.f.getOutputMatrix(), copy=True)  # zeros, [labels, dim]
-    emb = torch.nn.EmbeddingBag.from_pretrained(torch.from_numpy(inp), freeze=False, mode="mean", sparse=True).to(dev)
-    W = torch.nn.Parameter(torch.from_numpy(out).to(dev))
+    tree = ft.f.hierarchicalSoftmaxTree() if loss == "hs" else None
+    replicas = [_Replica(torch, d, inp, out, loss, tree) for d in devs]
 
     n_workers = max(1, int(workers or a.thread or 1))
-    q = queue.Queue(maxsize=4 * n_workers)
+    q = queue.Queue(maxsize=4 * n_workers + 2 * len(devs))
     stop = threading.Event()
 
     def feed(w):
         f = _ft.fasttext.TrainFeed(ft.f, w, n_workers)
         try:
             while not stop.is_set():
-                q.put(f.next(batch_size))
-        except Exception as e:  # pragma: no cover - surfaced in the main thread
+                item = f.next(batch_size)
+                while not stop.is_set():
+                    try:
+                        q.put(item, timeout=0.1)
+                        break
+                    except queue.Full:
+                        pass
+        except Exception as e:  # pragma: no cover - surfaced by the trainers
             q.put(e)
 
-    threads = [threading.Thread(target=feed, args=(w,), daemon=True) for w in range(n_workers)]
-    for t in threads:
+    feeders = [threading.Thread(target=feed, args=(w,), daemon=True) for w in range(n_workers)]
+    for t in feeders:
         t.start()
 
-    seen, steps, loss_avg, t0 = 0, 0, None, time.time()
-    report_every = max(1, int(total // 50))
-    next_report = report_every
+    lock = threading.Lock()
+    state = {"seen": 0, "loss": None, "error": None, "next_report": max(1, int(total // 50))}
+    t0 = time.time()
+    barrier = threading.Barrier(len(replicas), action=lambda: _average(torch, replicas)) if len(replicas) > 1 else None
+
+    def run(r):
+        steps = 0
+        try:
+            while True:
+                with lock:
+                    if state["seen"] >= total or state["error"] is not None:
+                        break
+                    lr = a.lr * (1.0 - state["seen"] / total)
+                item = q.get()
+                if isinstance(item, Exception):
+                    raise item
+                l, b = r.step(item, lr, scale, row_update)
+                lv = l.item() / max(1, b)
+                if not math.isfinite(lv):
+                    raise RuntimeError("loss is not finite; lower lr or output_lr_scale")
+                with lock:
+                    state["seen"] += item[4]
+                    state["loss"] = lv if state["loss"] is None else 0.98 * state["loss"] + 0.02 * lv
+                    if a.verbose >= 2 and state["seen"] >= state["next_report"]:
+                        state["next_report"] += max(1, int(total // 50))
+                        rate = state["seen"] / max(1e-9, time.time() - t0) / max(1, a.thread)
+                        print(f"\rProgress: {100 * min(1, state['seen'] / total):5.1f}% words/sec/thread: "
+                              f"{rate:9.0f} lr: {lr:9.6f} avg.loss: {state['loss']:9.6f}", end="", flush=True)
+                steps += 1
+                if barrier is not None and steps % sync_every == 0:
+                    barrier.wait()
+        except threading.BrokenBarrierError:
+            pass
+        except Exception as e:
+            with lock:
+                state["error"] = e
+            if barrier is not None:
+                barrier.abort()
+        finally:
+            # a replica that stops leaves the others free to stop at their next sync
+            if barrier is not None:
+                barrier.abort()
+
     try:
-        while seen < total:
-            item = q.get()
-            if isinstance(item, Exception):
-                raise item
-            ids, offsets, targets, _, tokens = item
-            lr = a.lr * (1.0 - seen / total)
-            ids_t = torch.from_numpy(ids.astype(np.int64)).to(dev, non_blocking=True)
-            off_t = torch.from_numpy(offsets).to(dev, non_blocking=True)
-            y = torch.from_numpy(targets.astype(np.int64)).to(dev, non_blocking=True)
-            h = emb(ids_t, off_t)
-            logits = h @ W.t()
-            loss = torch.nn.functional.cross_entropy(logits, y, reduction="sum")
-            emb.weight.grad = None
-            W.grad = None
-            loss.backward()
-            with torch.no_grad():
-                g = emb.weight.grad.coalesce()
-                rows, vals = g.indices()[0], g.values()
-                if row_update == "mean":
-                    vals = vals / torch.bincount(ids_t, minlength=emb.weight.shape[0])[rows].unsqueeze(1).to(vals.dtype)
-                emb.weight.index_add_(0, rows, vals, alpha=-lr)
-                W.add_(W.grad, alpha=-lr * scale)
-            seen += tokens
-            steps += 1
-            l = loss.item() / len(targets)
-            loss_avg = l if loss_avg is None else 0.98 * loss_avg + 0.02 * l
-            if not math.isfinite(l):
-                raise RuntimeError("loss is not finite; lower lr or output_lr_scale")
-            if a.verbose >= 2 and seen >= next_report:
-                next_report += report_every
-                rate = seen / max(1e-9, time.time() - t0) / max(1, a.thread)
-                print(f"\rProgress: {100 * min(1, seen / total):5.1f}% words/sec/thread: {rate:9.0f} "
-                      f"lr: {lr:9.6f} avg.loss: {loss_avg:9.6f}", end="", flush=True)
+        if len(replicas) == 1:
+            run(replicas[0])
+        else:
+            trainers = [threading.Thread(target=run, args=(r,)) for r in replicas]
+            for t in trainers:
+                t.start()
+            for t in trainers:
+                t.join()
+            if state["error"] is None:
+                _average(torch, replicas)
     finally:
         stop.set()
-        while True:  # unblock the feeders
-            try:
-                q.get_nowait()
-            except queue.Empty:
-                break
-        for t in threads:
+        for t in feeders:
             t.join(timeout=5)
+    if state["error"] is not None:
+        raise state["error"]
     if a.verbose >= 2:
         print()
 
-    ft.f.setMatrices(np.ascontiguousarray(emb.weight.detach().cpu().numpy(), dtype=np.float32),
-                     np.ascontiguousarray(W.detach().cpu().numpy(), dtype=np.float32))
+    r = replicas[0]
+    ft.f.setMatrices(np.ascontiguousarray(r.emb.weight.detach().cpu().numpy(), dtype=np.float32),
+                     np.ascontiguousarray(r.W.detach().cpu().numpy(), dtype=np.float32))
     ft.set_args(ft.f.getArgs())
     return ft

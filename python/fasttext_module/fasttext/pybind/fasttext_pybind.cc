@@ -297,6 +297,12 @@ PYBIND11_MODULE(fasttext_pybind, m) {
           [](fasttext::FastText& m, fasttext::Args& a) { m.prepareTraining(a); },
           py::call_guard<py::gil_scoped_release>())
       .def(
+          "hierarchicalSoftmaxTree",
+          [](fasttext::FastText& m) {
+            auto t = m.hierarchicalSoftmaxTree();
+            return py::make_tuple(t.first, t.second);
+          })
+      .def(
           "trainingTokens",
           // tokens per epoch, as the learning-rate schedule of train() counts them
           [](fasttext::FastText& m) { return m.getDictionary()->ntokens(); })

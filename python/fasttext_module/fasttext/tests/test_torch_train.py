@@ -91,11 +91,29 @@ class TestTorchTrain(unittest.TestCase):
         self.assertEqual(a[0], b[0])
         np.testing.assert_allclose(np.array(a[1]), np.array(b[1]))
 
+    def test_hs_and_ova_close_to_cpp(self):
+        for loss in ("hs", "ova"):
+            kw = dict(self.kw, loss=loss)
+            cpp = fasttext.train_supervised(**kw).test(self.test)[1]
+            m = fasttext.train_supervised_torch(**kw, batch_size=64, device="cpu")
+            acc = m.test(self.test)[1]
+            self.assertGreater(acc, cpp - 0.02, "%s: PyTorch %.4f vs C++ %.4f" % (loss, acc, cpp))
+            path = os.path.join(self.dir.name, "%s.bin" % loss)
+            m.save_model(path)
+            self.assertEqual(fasttext.load_model(path).test(self.test), m.test(self.test))
+
+    def test_several_devices(self):
+        m = fasttext.train_supervised_torch(**self.kw, batch_size=64, device=["cpu", "cpu"], sync_every=20)
+        cpp = fasttext.train_supervised(**self.kw).test(self.test)[1]
+        self.assertGreater(m.test(self.test)[1], cpp - 0.03)
+
     def test_rejects_unsupported(self):
         with self.assertRaises(NotImplementedError):
-            fasttext.train_supervised_torch(**dict(self.kw, loss="hs"), device="cpu")
+            fasttext.train_supervised_torch(**dict(self.kw, loss="ns"), device="cpu")
         with self.assertRaises(ValueError):
             fasttext.train_supervised_torch(**self.kw, device="cpu", row_update="nope")
+        with self.assertRaises(ValueError):
+            fasttext.train_supervised_torch(**self.kw, device="cpu", sync_every=0)
 
 
 if __name__ == "__main__":

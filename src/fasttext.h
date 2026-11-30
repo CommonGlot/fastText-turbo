@@ -84,6 +84,10 @@ class FastText {
   // builds the dictionary from the input file and the initial matrices. For
   // external trainers (fasttext.torch_train); see TrainFeed.
   void prepareTraining(const Args& args);
+  // The hierarchical-softmax tree of the current labels (as -loss hs builds it):
+  // per label, the output rows on its path to the root and the code at each.
+  std::pair<std::vector<std::vector<int32_t>>, std::vector<std::vector<bool>>>
+  hierarchicalSoftmaxTree() const;
 
  private:
   std::tuple<int64_t, double, double> progressInfo(real progress);
