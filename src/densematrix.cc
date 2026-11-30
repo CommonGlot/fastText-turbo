@@ -23,7 +23,11 @@ namespace fasttext {
 
 DenseMatrix::DenseMatrix() : DenseMatrix(0, 0) {}
 
-DenseMatrix::DenseMatrix(int64_t m, int64_t n) : Matrix(m, n), data_(m * n) {}
+// Zero-initialized like fastText's std::vector storage: uniform() fills only the blocks of its threads (a tenth of
+// the matrix each), and AlignedVector does not clear its memory.
+DenseMatrix::DenseMatrix(int64_t m, int64_t n) : Matrix(m, n), data_(m * n) {
+  std::fill(data_.begin(), data_.end(), 0.0);
+}
 
 DenseMatrix::DenseMatrix(DenseMatrix&& other) noexcept
     : Matrix(other.m_, other.n_), data_(std::move(other.data_)) {}
