@@ -10,6 +10,7 @@ from __future__ import print_function
 from __future__ import unicode_literals
 
 from .FastText import train_supervised
+from .torch_train import train_supervised_torch  # needs PyTorch only when called
 from .FastText import train_unsupervised
 from .FastText import load_model
 from .FastText import tokenize

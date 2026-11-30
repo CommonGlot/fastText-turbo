@@ -521,6 +521,59 @@ def read_args(arg_list, arg_dict, arg_names, default_values):
     return (ret, manually_set_args)
 
 
+supervised_default = unsupervised_default.copy()
+supervised_default.update(
+    {
+        "lr": 0.1,
+        "minCount": 1,
+        "minn": 0,
+        "maxn": 0,
+        "loss": "softmax",
+        "model": "supervised",
+        "cropProb": 0.0,
+        "cropMin": 1,
+        "cropMax": 0,
+        "cropUnit": "char",
+        "normProb": 0.0,
+        "crop": None,
+    }
+)
+
+supervised_arg_names = [
+    "input",
+    "lr",
+    "dim",
+    "ws",
+    "epoch",
+    "minCount",
+    "minCountLabel",
+    "minn",
+    "maxn",
+    "neg",
+    "wordNgrams",
+    "loss",
+    "bucket",
+    "thread",
+    "lrUpdateRate",
+    "t",
+    "label",
+    "verbose",
+    "pretrainedVectors",
+    "seed",
+    "autotuneValidationFile",
+    "autotuneMetric",
+    "autotunePredictions",
+    "autotuneDuration",
+    "autotuneModelSize",
+    "cropProb",
+    "cropMin",
+    "cropMax",
+    "cropUnit",
+    "normProb",
+    "crop",
+]
+
+
 def train_supervised(*kargs, **kwargs):
     """
     Train a supervised model and return a model object.
@@ -539,57 +592,7 @@ def train_supervised(*kargs, **kwargs):
     crop=["char:0.30:10:40", "word:0.10:2:5"]. Each line is cut by at most one
     kind. These are training options only; model files do not change.
     """
-    supervised_default = unsupervised_default.copy()
-    supervised_default.update(
-        {
-            "lr": 0.1,
-            "minCount": 1,
-            "minn": 0,
-            "maxn": 0,
-            "loss": "softmax",
-            "model": "supervised",
-            "cropProb": 0.0,
-            "cropMin": 1,
-            "cropMax": 0,
-            "cropUnit": "char",
-            "normProb": 0.0,
-            "crop": None,
-        }
-    )
-
-    arg_names = [
-        "input",
-        "lr",
-        "dim",
-        "ws",
-        "epoch",
-        "minCount",
-        "minCountLabel",
-        "minn",
-        "maxn",
-        "neg",
-        "wordNgrams",
-        "loss",
-        "bucket",
-        "thread",
-        "lrUpdateRate",
-        "t",
-        "label",
-        "verbose",
-        "pretrainedVectors",
-        "seed",
-        "autotuneValidationFile",
-        "autotuneMetric",
-        "autotunePredictions",
-        "autotuneDuration",
-        "autotuneModelSize",
-        "cropProb",
-        "cropMin",
-        "cropMax",
-        "cropUnit",
-        "normProb",
-        "crop",
-    ]
+    arg_names = supervised_arg_names
     args, manually_set_args = read_args(kargs, kwargs, arg_names, supervised_default)
     a = _build_args(args, manually_set_args)
     ft = _FastText(args=a)

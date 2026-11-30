@@ -10,6 +10,7 @@
 #include <autotune.h>
 #include <densematrix.h>
 #include <fasttext.h>
+#include <trainfeed.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -176,6 +177,28 @@ PYBIND11_MODULE(fasttext_pybind, m) {
       },
       py::call_guard<py::gil_scoped_release>());
 
+  // Training examples for fasttext.torch_train, read exactly as train() reads them (see trainfeed.h).
+  py::class_<fasttext::TrainFeed>(m, "TrainFeed")
+      .def(py::init([](fasttext::FastText& ft, int32_t worker, int32_t workers) {
+        return new fasttext::TrainFeed(
+            std::make_shared<fasttext::Args>(ft.getArgs()), ft.getDictionary(), worker, workers);
+      }))
+      .def("next", [](fasttext::TrainFeed& f, int32_t n) {
+        std::vector<int32_t> ids, targets;
+        std::vector<int64_t> offsets, targetOffsets;
+        int64_t tokens;
+        {
+          py::gil_scoped_release release;
+          tokens = f.next(n, ids, offsets, targets, targetOffsets);
+        }
+        return py::make_tuple(
+            py::array_t<int32_t>(ids.size(), ids.data()),
+            py::array_t<int64_t>(offsets.size(), offsets.data()),
+            py::array_t<int32_t>(targets.size(), targets.data()),
+            py::array_t<int64_t>(targetOffsets.size(), targetOffsets.data()),
+            tokens);
+      });
+
   py::class_<fasttext::Vector>(m, "Vector", py::buffer_protocol())
       .def(py::init<py::ssize_t>())
       .def_buffer([](fasttext::Vector& m) -> py::buffer_info {
@@ -269,6 +292,14 @@ PYBIND11_MODULE(fasttext_pybind, m) {
                     outputMatrixInfo.shape[1],
                     static_cast<float*>(outputMatrixInfo.ptr)));
           })
+      .def(
+          "prepareTraining",
+          [](fasttext::FastText& m, fasttext::Args& a) { m.prepareTraining(a); },
+          py::call_guard<py::gil_scoped_release>())
+      .def(
+          "trainingTokens",
+          // tokens per epoch, as the learning-rate schedule of train() counts them
+          [](fasttext::FastText& m) { return m.getDictionary()->ntokens(); })
       .def(
           "loadModel",
           [](fasttext::FastText& m, std::string s) { m.loadModel(s); })

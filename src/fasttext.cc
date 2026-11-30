@@ -814,6 +814,11 @@ std::shared_ptr<Matrix> FastText::createTrainOutputMatrix() const {
 }
 
 void FastText::train(const Args& args, const TrainCallback& callback) {
+  prepareTraining(args);
+  startThreads(callback);
+}
+
+void FastText::prepareTraining(const Args& args) {
   if (!(args.cropProb >= 0.0 && args.cropProb <= 1.0) ||
       !(args.normProb >= 0.0 && args.normProb <= 1.0)) {
     throw std::invalid_argument("-cropProb and -normProb must be in [0, 1]");
@@ -864,7 +869,6 @@ void FastText::train(const Args& args, const TrainCallback& callback) {
   auto loss = createLoss(output_);
   bool normalizeGradient = (args_->model == model_name::sup);
   model_ = std::make_shared<Model>(input_, output_, loss, normalizeGradient);
-  startThreads(callback);
 }
 
 void FastText::abort() {

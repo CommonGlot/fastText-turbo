@@ -78,6 +78,14 @@ class FastText {
   void precomputeWordVectors(DenseMatrix& wordVectors);
   bool keepTraining(const int64_t ntokens) const;
   void buildModel();
+
+ public:
+  // Everything train() does before its threads start: checks the arguments,
+  // builds the dictionary from the input file and the initial matrices. For
+  // external trainers (fasttext.torch_train); see TrainFeed.
+  void prepareTraining(const Args& args);
+
+ private:
   std::tuple<int64_t, double, double> progressInfo(real progress);
 
  public:
