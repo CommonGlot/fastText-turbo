@@ -93,28 +93,42 @@ class _Replica:
                 M[i, :len(p)] = 1.0
             self.P, self.C, self.M = (torch.from_numpy(x).to(dev) for x in (P, C, M))
 
-    def step(self, batch, lr, scale, row_update):
-        torch, F = self.torch, self.torch.nn.functional
-        ids, offsets, targets, target_offsets, _ = batch
-        dev = self.dev
-        ids_t = torch.from_numpy(ids.astype(np.int64)).to(dev, non_blocking=True)
-        off_t = torch.from_numpy(offsets).to(dev, non_blocking=True)
-        h = self.emb(ids_t, off_t)
+    def to_device(self, batch):
+        """A feed batch as tensors on this replica's device (int32 ids and offsets, copied through pinned memory
+        on CUDA so the copy overlaps with the running step)."""
+        torch = self.torch
+        ids, offsets, targets, target_offsets, tokens = batch
+        pin = self.dev.type == "cuda"
+
+        def put(x):
+            t = torch.from_numpy(np.ascontiguousarray(x))
+            return (t.pin_memory() if pin else t).to(self.dev, non_blocking=pin)
+
         b = len(offsets)
+        out = {"ids": put(ids), "offsets": put(offsets.astype(np.int32)), "b": b, "tokens": tokens}
+        if self.loss == "ova":
+            counts = np.diff(np.append(target_offsets, len(targets)))
+            out["rows"] = put(np.repeat(np.arange(b, dtype=np.int64), counts))
+            out["cols"] = put(targets.astype(np.int64))
+        else:
+            out["y"] = put(targets.astype(np.int64))
+        return out
+
+    def step(self, d, lr, scale, row_update):
+        """One update on a batch from to_device. Returns the summed loss as a device tensor (no synchronization)."""
+        torch, F = self.torch, self.torch.nn.functional
+        ids_t, b = d["ids"], d["b"]
+        h = self.emb(ids_t, d["offsets"])
         if self.loss == "softmax":
-            y = torch.from_numpy(targets.astype(np.int64)).to(dev, non_blocking=True)
-            loss = F.cross_entropy(h @ self.W.t(), y, reduction="sum")
+            loss = F.cross_entropy(h @ self.W.t(), d["y"], reduction="sum")
         elif self.loss == "hs":
-            y = torch.from_numpy(targets.astype(np.int64)).to(dev, non_blocking=True)
+            y = d["y"]
             nodes, codes, mask = self.P[y], self.C[y], self.M[y]
             logits = (self.W[nodes] * h.unsqueeze(1)).sum(-1)
             loss = F.binary_cross_entropy_with_logits(logits, codes, weight=mask, reduction="sum")
         else:  # ova: every label is a binary problem; the line's labels are the positives
-            counts = np.diff(np.append(target_offsets, len(targets)))
-            rows = torch.from_numpy(np.repeat(np.arange(b), counts)).to(dev)
-            cols = torch.from_numpy(targets.astype(np.int64)).to(dev)
-            Y = torch.zeros((b, self.W.shape[0]), device=dev)
-            Y[rows, cols] = 1.0
+            Y = torch.zeros((b, self.W.shape[0]), device=self.dev)
+            Y[d["rows"], d["cols"]] = 1.0
             loss = F.binary_cross_entropy_with_logits(h @ self.W.t(), Y, reduction="sum")
         self.emb.weight.grad = None
         self.W.grad = None
@@ -125,7 +139,7 @@ class _Replica:
                 for g in o.param_groups:
                     g["lr"] = lr
                 o.step()
-            return loss.detach(), b
+            return loss.detach()
         loss.backward()
         with torch.no_grad():
             g = self.emb.weight.grad.coalesce()
@@ -135,7 +149,7 @@ class _Replica:
                 vals = vals / cnt.unsqueeze(1).to(vals.dtype)
             self.emb.weight.index_add_(0, rows, vals, alpha=-lr)
             self.W.add_(self.W.grad, alpha=-lr * scale)
-        return loss.detach(), b
+        return loss.detach()
 
 
 def _average(torch, replicas):
@@ -151,7 +165,8 @@ def _average(torch, replicas):
 
 
 def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, output_lr_scale=None,
-                           row_update="mean", sync_every=200, optimizer="sgd", warmup=0.01, **kwargs):
+                           row_update="mean", sync_every=200, optimizer="sgd", warmup=0.01, dictionary=None,
+                           **kwargs):
     """Train a supervised model with PyTorch and return it as a fastText model.
 
     Takes the arguments of train_supervised (input, lr, dim, epoch, minCount, minn, maxn, wordNgrams, bucket,
@@ -168,7 +183,11 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
       optimizer: "sgd" (fastText's update, default), "adagrad" or "adam" (adaptive per-parameter steps; better with
         many labels and large batches; lr then is the optimizer's learning rate, e.g. 0.1-0.5 for adagrad and
         about 1e-3-1e-2 for adam),
-      warmup: share of training over which the learning rate ramps up from 0 before the linear decay (default 0.01).
+      warmup: share of training over which the learning rate ramps up from 0 before the linear decay (default 0.01),
+      dictionary: a file to cache the dictionary in: read when it was built from the same input file with the same
+        dictionary settings, otherwise built (single-threaded, minutes on large corpora) and written there.
+      workers defaults to 3 C++ feed threads per device (one thread makes ~70k examples/s with crops; a T4 trains
+        ~120-150k/s).
     """
     torch = _torch()
     args, manually_set = _ft.read_args(kargs, kwargs, _ft.supervised_arg_names, _ft.supervised_default)
@@ -190,7 +209,7 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
     if not 0.0 <= warmup < 1.0:
         raise ValueError("warmup must be in [0, 1)")
     ft = _ft._FastText(args=a)
-    ft.f.prepareTraining(a)
+    ft.f.prepareTraining(a, dictionary or "")
     a = ft.f.getArgs()
     ntokens = ft.f.trainingTokens()
     total = a.epoch * ntokens
@@ -203,7 +222,7 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
     tree = ft.f.hierarchicalSoftmaxTree() if loss == "hs" else None
     replicas = [_Replica(torch, d, inp, out, loss, tree, optimizer) for d in devs]
 
-    n_workers = max(1, int(workers or a.thread or 1))
+    n_workers = max(1, int(workers or 3 * len(devs)))
     q = queue.Queue(maxsize=4 * n_workers + 2 * len(devs))
     stop = threading.Event()
 
@@ -230,8 +249,29 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
     t0 = time.time()
     barrier = threading.Barrier(len(replicas), action=lambda: _average(torch, replicas)) if len(replicas) > 1 else None
 
+    def prefetch(r):
+        """Moves batches from the shared feed queue to this replica's device ahead of the step."""
+        try:
+            while not stop.is_set():
+                try:
+                    item = q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if isinstance(item, Exception):
+                    r.ready.put(item)
+                    return
+                d = r.to_device(item)
+                while not stop.is_set():
+                    try:
+                        r.ready.put(d, timeout=0.1)
+                        break
+                    except queue.Full:
+                        pass
+        except Exception as e:  # pragma: no cover
+            r.ready.put(e)
+
     def run(r):
-        steps = 0
+        steps, pending, pending_n = 0, [], 0
         try:
             while True:
                 with lock:
@@ -240,24 +280,33 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
                     progress = state["seen"] / total
                     lr = a.lr * (1.0 - progress) * (min(1.0, progress / warmup) if warmup > 0 else 1.0)
                     lr = max(lr, a.lr * 1e-4) if progress < warmup else lr
-                item = q.get()
-                if isinstance(item, Exception):
-                    raise item
-                l, b = r.step(item, lr, scale, row_update)
-                lv = l.item() / max(1, b)
-                if not math.isfinite(lv):
-                    raise RuntimeError("loss is not finite; lower lr or output_lr_scale")
+                d = r.ready.get()
+                if isinstance(d, Exception):
+                    raise d
+                pending.append(r.step(d, lr, scale, row_update))
+                pending_n += d["b"]
                 with lock:
-                    state["seen"] += item[4]
-                    state["loss"] = lv if state["loss"] is None else 0.98 * state["loss"] + 0.02 * lv
-                    if a.verbose >= 2 and state["seen"] >= state["next_report"]:
-                        state["next_report"] += max(1, int(total // 50))
-                        rate = state["seen"] / max(1e-9, time.time() - t0) / max(1, a.thread)
-                        print(f"\rProgress: {100 * min(1, state['seen'] / total):5.1f}% words/sec/thread: "
-                              f"{rate:9.0f} lr: {lr:9.6f} avg.loss: {state['loss']:9.6f}", end="", flush=True)
+                    state["seen"] += d["tokens"]
                 steps += 1
+                # read the loss only now and then: .item() makes the CPU wait for the GPU
+                if steps % 50 == 0:
+                    lv = r.torch.stack(pending).sum().item() / max(1, pending_n)
+                    pending, pending_n = [], 0
+                    if not math.isfinite(lv):
+                        raise RuntimeError("loss is not finite; lower lr or output_lr_scale")
+                    with lock:
+                        state["loss"] = lv if state["loss"] is None else 0.9 * state["loss"] + 0.1 * lv
+                        if a.verbose >= 2 and state["seen"] >= state["next_report"]:
+                            state["next_report"] += max(1, int(total // 50))
+                            rate = state["seen"] / max(1e-9, time.time() - t0) / max(1, a.thread)
+                            print(f"\rProgress: {100 * min(1, state['seen'] / total):5.1f}% words/sec/thread: "
+                                  f"{rate:9.0f} lr: {lr:9.6f} avg.loss: {state['loss']:9.6f}", end="", flush=True)
                 if barrier is not None and steps % sync_every == 0:
                     barrier.wait()
+            if pending:
+                lv = r.torch.stack(pending).sum().item() / max(1, pending_n)
+                if not math.isfinite(lv):
+                    raise RuntimeError("loss is not finite; lower lr or output_lr_scale")
         except threading.BrokenBarrierError:
             pass
         except Exception as e:
@@ -269,6 +318,12 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
             # a replica that stops leaves the others free to stop at their next sync
             if barrier is not None:
                 barrier.abort()
+
+    for r in replicas:
+        r.ready = queue.Queue(maxsize=3)
+    prefetchers = [threading.Thread(target=prefetch, args=(r,), daemon=True) for r in replicas]
+    for t in prefetchers:
+        t.start()
 
     try:
         if len(replicas) == 1:
@@ -283,7 +338,7 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
                 _average(torch, replicas)
     finally:
         stop.set()
-        for t in feeders:
+        for t in feeders + prefetchers:
             t.join(timeout=5)
     if state["error"] is not None:
         raise state["error"]

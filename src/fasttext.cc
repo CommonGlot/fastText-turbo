@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -826,7 +828,26 @@ FastText::hierarchicalSoftmaxTree() const {
   return {hs.paths(), hs.codes()};
 }
 
-void FastText::prepareTraining(const Args& args) {
+namespace {
+
+// What defines a dictionary: the input file and the settings readFromFile uses.
+std::string dictionaryKey(const Args& a) {
+  std::ostringstream k;
+  std::error_code ec;
+  auto size = std::filesystem::file_size(a.input, ec);
+  auto mtime = static_cast<long long>(std::filesystem::last_write_time(a.input, ec).time_since_epoch().count());
+  k << "input=" << a.input << " size=" << size << " mtime=" << mtime << " model=" << int(a.model)
+    << " minCount=" << a.minCount << " minCountLabel=" << a.minCountLabel << " wordNgrams=" << a.wordNgrams
+    << " bucket=" << a.bucket << " minn=" << a.minn << " maxn=" << a.maxn << " t=" << a.t
+    << " label=" << a.label;
+  return k.str();
+}
+
+const char* kDictionaryMagic = "fasttext-turbo dictionary 1";
+
+} // namespace
+
+void FastText::prepareTraining(const Args& args, const std::string& dictionaryCache) {
   if (!(args.cropProb >= 0.0 && args.cropProb <= 1.0) ||
       !(args.normProb >= 0.0 && args.normProb <= 1.0)) {
     throw std::invalid_argument("-cropProb and -normProb must be in [0, 1]");
@@ -864,7 +885,28 @@ void FastText::prepareTraining(const Args& args) {
     throw std::invalid_argument(
         args_->input + " cannot be opened for training!");
   }
-  dict_->readFromFile(ifs);
+  bool cached = false;
+  const std::string key = dictionaryKey(*args_);
+  if (!dictionaryCache.empty()) {
+    std::ifstream cin(dictionaryCache, std::ifstream::binary);
+    std::string magic, stored;
+    if (cin.is_open() && std::getline(cin, magic) && magic == kDictionaryMagic &&
+        std::getline(cin, stored) && stored == key) {
+      dict_ = std::make_shared<Dictionary>(args_, cin);
+      cached = true;
+    }
+  }
+  if (!cached) {
+    dict_->readFromFile(ifs);
+    if (!dictionaryCache.empty()) {
+      std::ofstream cout(dictionaryCache, std::ofstream::binary);
+      if (!cout.is_open()) {
+        throw std::invalid_argument(dictionaryCache + " cannot be opened for writing!");
+      }
+      cout << kDictionaryMagic << "\n" << key << "\n";
+      dict_->save(cout);
+    }
+  }
   ifs.close();
 
   if (!args_->pretrainedVectors.empty()) {

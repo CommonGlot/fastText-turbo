@@ -82,8 +82,11 @@ class FastText {
  public:
   // Everything train() does before its threads start: checks the arguments,
   // builds the dictionary from the input file and the initial matrices. For
-  // external trainers (fasttext.torch_train); see TrainFeed.
-  void prepareTraining(const Args& args);
+  // external trainers (fasttext.torch_train); see TrainFeed. With
+  // dictionaryCache, the dictionary is read from that file when it was built
+  // from the same input file (path, size, modification time) with the same
+  // dictionary settings, and otherwise built and written there.
+  void prepareTraining(const Args& args, const std::string& dictionaryCache = "");
   // The hierarchical-softmax tree of the current labels (as -loss hs builds it):
   // per label, the output rows on its path to the root and the code at each.
   std::pair<std::vector<std::vector<int32_t>>, std::vector<std::vector<bool>>>

@@ -294,7 +294,10 @@ PYBIND11_MODULE(fasttext_pybind, m) {
           })
       .def(
           "prepareTraining",
-          [](fasttext::FastText& m, fasttext::Args& a) { m.prepareTraining(a); },
+          [](fasttext::FastText& m, fasttext::Args& a, std::string dictionaryCache) {
+            m.prepareTraining(a, dictionaryCache);
+          },
+          py::arg("args"), py::arg("dictionaryCache") = std::string(),
           py::call_guard<py::gil_scoped_release>())
       .def(
           "hierarchicalSoftmaxTree",
