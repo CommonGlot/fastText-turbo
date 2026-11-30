@@ -22,6 +22,10 @@
 # the same weights), and the output matrix gets the batch's summed gradient times output_lr_scale (default
 # 1 / sqrt(batch_size)).
 #
+# optimizer="adagrad" or "adam" replace fastText's SGD by adaptive per-parameter steps (lr is then that optimizer's
+# learning rate); with many labels and large batches they learn much better than batched SGD. warmup ramps the
+# learning rate up over the first share of training.
+#
 # Several devices (device=["cuda:0", "cuda:1", ...] or "cuda:all"): local SGD. Each device trains a copy of the model
 # on its share of the examples; every sync_every updates the copies are averaged. The learning-rate schedule counts
 # the tokens of all devices.
@@ -65,11 +69,17 @@ def _devices(torch, device):
 class _Replica:
     """One copy of the model on one device, and its update step."""
 
-    def __init__(self, torch, dev, inp, out, loss, tree):
-        self.torch, self.dev, self.loss = torch, dev, loss
+    def __init__(self, torch, dev, inp, out, loss, tree, optimizer):
+        self.torch, self.dev, self.loss, self.optimizer = torch, dev, loss, optimizer
         self.emb = torch.nn.EmbeddingBag.from_pretrained(
             torch.from_numpy(inp.copy()), freeze=False, mode="mean", sparse=True).to(dev)
         self.W = torch.nn.Parameter(torch.from_numpy(out.copy()).to(dev))
+        if optimizer == "adagrad":
+            self.opts = [torch.optim.Adagrad([self.emb.weight], lr=1.0), torch.optim.Adagrad([self.W], lr=1.0)]
+        elif optimizer == "adam":
+            self.opts = [torch.optim.SparseAdam([self.emb.weight], lr=1.0), torch.optim.Adam([self.W], lr=1.0)]
+        else:
+            self.opts = None
         if loss == "hs":
             paths, codes = tree
             depth = max((len(p) for p in paths), default=0)
@@ -108,6 +118,14 @@ class _Replica:
             loss = F.binary_cross_entropy_with_logits(h @ self.W.t(), Y, reduction="sum")
         self.emb.weight.grad = None
         self.W.grad = None
+        if self.opts is not None:
+            # adaptive optimizers: per-parameter step sizes, so no hand scaling; adam on the mean loss
+            (loss / b if self.optimizer == "adam" else loss).backward()
+            for o in self.opts:
+                for g in o.param_groups:
+                    g["lr"] = lr
+                o.step()
+            return loss.detach(), b
         loss.backward()
         with torch.no_grad():
             g = self.emb.weight.grad.coalesce()
@@ -133,7 +151,7 @@ def _average(torch, replicas):
 
 
 def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, output_lr_scale=None,
-                           row_update="mean", sync_every=200, **kwargs):
+                           row_update="mean", sync_every=200, optimizer="sgd", warmup=0.01, **kwargs):
     """Train a supervised model with PyTorch and return it as a fastText model.
 
     Takes the arguments of train_supervised (input, lr, dim, epoch, minCount, minn, maxn, wordNgrams, bucket,
@@ -146,7 +164,11 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
       row_update: "mean" (default): an input row gets the mean of the gradients of its occurrences in the batch,
         so a row used once is updated as by fastText and a row in every example (</s>, frequent words) cannot
         overshoot; "sum": the sum, i.e. one fastText step per occurrence, all from the same weights,
-      sync_every: with several devices, updates per device between two averages of the copies (default 200).
+      sync_every: with several devices, updates per device between two averages of the copies (default 200),
+      optimizer: "sgd" (fastText's update, default), "adagrad" or "adam" (adaptive per-parameter steps; better with
+        many labels and large batches; lr then is the optimizer's learning rate, e.g. 0.1-0.5 for adagrad and
+        about 1e-3-1e-2 for adam),
+      warmup: share of training over which the learning rate ramps up from 0 before the linear decay (default 0.01).
     """
     torch = _torch()
     args, manually_set = _ft.read_args(kargs, kwargs, _ft.supervised_arg_names, _ft.supervised_default)
@@ -163,6 +185,10 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
         raise ValueError('row_update must be "mean" or "sum"')
     if sync_every < 1:
         raise ValueError("sync_every must be >= 1")
+    if optimizer not in ("sgd", "adagrad", "adam"):
+        raise ValueError('optimizer must be "sgd", "adagrad" or "adam"')
+    if not 0.0 <= warmup < 1.0:
+        raise ValueError("warmup must be in [0, 1)")
     ft = _ft._FastText(args=a)
     ft.f.prepareTraining(a)
     a = ft.f.getArgs()
@@ -175,7 +201,7 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
     inp = np.array(ft.f.getInputMatrix(), copy=True)  # fastText's own initialization (uniform +-1/dim)
     out = np.array(ft.f.getOutputMatrix(), copy=True)  # zeros, [labels, dim]
     tree = ft.f.hierarchicalSoftmaxTree() if loss == "hs" else None
-    replicas = [_Replica(torch, d, inp, out, loss, tree) for d in devs]
+    replicas = [_Replica(torch, d, inp, out, loss, tree, optimizer) for d in devs]
 
     n_workers = max(1, int(workers or a.thread or 1))
     q = queue.Queue(maxsize=4 * n_workers + 2 * len(devs))
@@ -211,7 +237,9 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
                 with lock:
                     if state["seen"] >= total or state["error"] is not None:
                         break
-                    lr = a.lr * (1.0 - state["seen"] / total)
+                    progress = state["seen"] / total
+                    lr = a.lr * (1.0 - progress) * (min(1.0, progress / warmup) if warmup > 0 else 1.0)
+                    lr = max(lr, a.lr * 1e-4) if progress < warmup else lr
                 item = q.get()
                 if isinstance(item, Exception):
                     raise item
