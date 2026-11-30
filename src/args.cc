@@ -111,6 +111,20 @@ std::string Args::metricToString(metric_name mn) const {
   return "Unknown metric name!"; // should never happen
 }
 
+void Args::addCrop(const std::string& spec) {
+  // unit:prob:min:max, e.g. word:0.1:1:1 or char:0.15:5:40
+  std::vector<std::string> part;
+  size_t from = 0;
+  for (size_t at; (at = spec.find(':', from)) != std::string::npos; from = at + 1) {
+    part.push_back(spec.substr(from, at - from));
+  }
+  part.push_back(spec.substr(from));
+  if (part.size() != 4 || (part[0] != "char" && part[0] != "word")) {
+    throw std::invalid_argument("-crop takes unit:prob:min:max with unit char or word, got " + spec);
+  }
+  crops.push_back(CropSpec{std::stod(part[1]), std::stoi(part[2]), std::stoi(part[3]), part[0] == "word"});
+}
+
 void Args::parseArgs(const std::vector<std::string>& args) {
   const std::string& command(args[1]);
   if (command == "supervised") {
@@ -202,6 +216,8 @@ void Args::parseArgs(const std::vector<std::string>& args) {
         cropMax = std::stoi(args.at(ai + 1));
       } else if (args[ai] == "-cropUnit") {
         cropUnit = std::string(args.at(ai + 1));
+      } else if (args[ai] == "-crop") {
+        addCrop(args.at(ai + 1));
       } else if (args[ai] == "-normProb") {
         normProb = std::stod(args.at(ai + 1));
       } else if (args[ai] == "-qnorm") {
@@ -310,6 +326,9 @@ void Args::printTrainingHelp() {
       << "  -cropMin            min span length [" << cropMin << "]\n"
       << "  -cropMax            max span length [" << cropMax << "]\n"
       << "  -cropUnit           span unit: char or word [" << cropUnit << "]\n"
+      << "  -crop               unit:prob:min:max, one more kind of span, repeatable "
+         "(e.g. -crop word:0.1:1:1 -crop char:0.15:5:40); each line is cut by at "
+         "most one kind []\n"
       << "  -normProb           probability of training on the CommonLID-style\n"
          "                      normalized line (lowercased, without punctuation\n"
          "                      and digits) [" << normProb << "]\n";

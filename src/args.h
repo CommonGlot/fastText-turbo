@@ -60,6 +60,17 @@ class Args {
   bool saveOutput;
   int seed;
   // Training only; not saved in model files.
+  // One kind of span a training line may be cut to (see -crop).
+  struct CropSpec {
+    double prob;
+    int32_t min;
+    int32_t max;
+    bool word;
+  };
+  // All crop kinds; each line draws once and is cut by at most one of them.
+  std::vector<CropSpec> crops;
+  // Adds one kind of span from "unit:prob:min:max" (unit char or word).
+  void addCrop(const std::string& spec);
   double cropProb;
   int cropMin;
   int cropMax;

@@ -431,11 +431,16 @@ def _build_args(args, manually_set_args):
     if type(args["autotuneModelSize"]) == int:
         args["autotuneModelSize"] = str(args["autotuneModelSize"])
 
+    crop = args.pop("crop", None)
     a = fasttext.args()
     for (k, v) in args.items():
         setattr(a, k, v)
         if k in manually_set_args:
             a.setManual(k)
+    if crop:
+        # one more kind of span per "unit:prob:min:max" string (see -crop)
+        for spec in [crop] if isinstance(crop, str) else crop:
+            a.addCrop(spec)
     a.output = ""  # User should use save_model
     a.saveOutput = 0  # Never use this
     if a.wordNgrams <= 1 and a.maxn == 0:
@@ -528,6 +533,11 @@ def train_supervised(*kargs, **kwargs):
     The input file must must contain at least one label per line. For an
     example consult the example datasets which are part of the fastText
     repository such as the dataset pulled by classification-example.sh.
+
+    Crop augmentation: crop_prob/crop_min/crop_max/crop_unit give one kind of
+    span; crop="unit:prob:min:max" (or a list of them) adds more kinds, e.g.
+    crop=["char:0.30:10:40", "word:0.10:2:5"]. Each line is cut by at most one
+    kind. These are training options only; model files do not change.
     """
     supervised_default = unsupervised_default.copy()
     supervised_default.update(
@@ -543,6 +553,7 @@ def train_supervised(*kargs, **kwargs):
             "cropMax": 0,
             "cropUnit": "char",
             "normProb": 0.0,
+            "crop": None,
         }
     )
 
@@ -577,6 +588,7 @@ def train_supervised(*kargs, **kwargs):
         "cropMax",
         "cropUnit",
         "normProb",
+        "crop",
     ]
     args, manually_set_args = read_args(kargs, kwargs, arg_names, supervised_default)
     a = _build_args(args, manually_set_args)

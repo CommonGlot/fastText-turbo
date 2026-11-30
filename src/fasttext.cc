@@ -721,7 +721,7 @@ void FastText::trainThread(int32_t threadId, const TrainCallback& callback) {
       }
       real lr = args_->lr * (1.0 - progress);
       if (args_->model == model_name::sup) {
-        if (args_->cropProb > 0.0 || args_->normProb > 0.0) {
+        if (!args_->crops.empty() || args_->normProb > 0.0) {
           localTokenCount += dict_->getLine(ifs, line, labels, state.rng);
         } else {
           localTokenCount += dict_->getLine(ifs, line, labels);
@@ -824,7 +824,23 @@ void FastText::train(const Args& args, const TrainCallback& callback) {
   if (args.cropUnit != "char" && args.cropUnit != "word") {
     throw std::invalid_argument("-cropUnit must be char or word");
   }
-  args_ = std::make_shared<Args>(args);
+  // -cropProb/-cropMin/-cropMax/-cropUnit are the first kind of span, so that a
+  // run with only those options draws the same random numbers as before.
+  Args a = args;
+  if (a.cropProb > 0.0) {
+    a.crops.insert(a.crops.begin(), Args::CropSpec{a.cropProb, a.cropMin, a.cropMax, a.cropUnit == "word"});
+  }
+  double total = 0.0;
+  for (const auto& spec : a.crops) {
+    if (!(spec.prob >= 0.0 && spec.prob <= 1.0) || spec.min < 1 || spec.max < spec.min) {
+      throw std::invalid_argument("-crop needs 0 <= prob <= 1 and 1 <= min <= max");
+    }
+    total += spec.prob;
+  }
+  if (total > 1.0 + 1e-9) {
+    throw std::invalid_argument("the probabilities of -cropProb and -crop add up to more than 1");
+  }
+  args_ = std::make_shared<Args>(a);
   dict_ = std::make_shared<Dictionary>(args_);
   if (args_->input == "-") {
     // manage expectations

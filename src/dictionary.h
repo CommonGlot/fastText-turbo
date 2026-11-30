@@ -43,7 +43,7 @@ class Dictionary {
   void initNgrams();
   void reset(std::istream&) const;
   void pushHash(std::vector<int32_t>&, int32_t) const;
-  void cropTokens(std::vector<std::string>&, std::minstd_rand&) const;
+  void cropTokens(std::vector<std::string>&, std::minstd_rand&, const Args::CropSpec&) const;
   void addSubwords(std::vector<int32_t>&, const std::string_view, int32_t) const;
 
   std::shared_ptr<Args> args_;

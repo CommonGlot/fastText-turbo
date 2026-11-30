@@ -469,9 +469,18 @@ int32_t Dictionary::getLine(
       break;
     }
   }
-  if (args_->cropProb > 0 &&
-      std::uniform_real_distribution<>(0, 1)(rng) < args_->cropProb) {
-    cropTokens(tokens, rng);
+  if (!args_->crops.empty()) {
+    // One draw picks at most one kind of span (in the order given); with only the
+    // -cropProb options this is the same draw as before.
+    const double u = std::uniform_real_distribution<>(0, 1)(rng);
+    double cum = 0.0;
+    for (const auto& spec : args_->crops) {
+      cum += spec.prob;
+      if (u < cum) {
+        cropTokens(tokens, rng, spec);
+        break;
+      }
+    }
   }
   // Normalize after cropping, as when a short input is cleaned before
   // prediction.
@@ -507,14 +516,15 @@ int32_t Dictionary::getLine(
 // tokens joined by single spaces.
 void Dictionary::cropTokens(
     std::vector<std::string>& tokens,
-    std::minstd_rand& rng) const {
+    std::minstd_rand& rng,
+    const Args::CropSpec& spec) const {
   const bool eos = !tokens.empty() && tokens.back() == EOS;
   if (eos) {
     tokens.pop_back();
   }
   const int32_t length =
-      std::uniform_int_distribution<int32_t>(args_->cropMin, args_->cropMax)(rng);
-  if (args_->cropUnit == "word") {
+      std::uniform_int_distribution<int32_t>(spec.min, spec.max)(rng);
+  if (spec.word) {
     if (length < static_cast<int32_t>(tokens.size())) {
       auto first = tokens.begin() +
           std::uniform_int_distribution<size_t>(0, tokens.size() - length)(rng);

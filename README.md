@@ -30,12 +30,16 @@ same `import fasttext`, command line and model files, and:
   GPU (`device="mps"`). Needs PyTorch: `pip install fasttext-turbo[gpu]`.
 - **NumPy 1 and 2:** the `copy=False` calls that fail on NumPy 2 are fixed.
 - **Short-text training:** `-cropProb`, `-cropMin`, `-cropMax`,
-  `-cropUnit char|word` train on random spans of each line.
+  `-cropUnit char|word` train on random spans of each line. `-crop unit:prob:min:max`
+  (repeatable) adds more kinds of span, each line being cut by at most one, e.g.
+  `-crop char:0.30:10:40 -crop word:0.10:2:5` (Python: `crop=["char:0.30:10:40", "word:0.10:2:5"]`).
+  For language identification this mixture beat a single kind of span on CommonLID and on
+  short-text calibration. With only the `-crop*` options above, models are byte-identical to before.
 - **Normalized-text training:** `-normProb` trains on lines lowercased and
   stripped of punctuation and digits, like the CommonLID input cleaner.
 - **Prebuilt wheels** for Linux, macOS and Windows, Python 3.9-3.15.
 
-Both training options are off by default and are not stored in the model.
+These training options are off by default and are not stored in the model.
 How it works and full benchmarks:
 [Fast Inference for fastText](https://commonglot.github.io/blog/fasttext-turbo.html).
 
