@@ -48,7 +48,11 @@ same `import fasttext`, command line and model files, and:
   original fastText. On a 10-label test with 600k training lines it reached P@1 0.809 against 0.813 for the
   C++ trainer at batch sizes 256–4096; with batch 1024, softmax 0.813 (C++ 0.812), hierarchical softmax 0.755
   (0.742), one-vs-all 0.813 (0.804). Several devices train copies of the model on their share of the data and
-  average them every `sync_every` updates (local SGD). The C++ trainer (`train_supervised`,
+  merge them every `sync_every` updates (local SGD). The default `merge="touched"` gives each input row the mean
+  change of the copies that changed it and each label row the copies' changes weighted by how many lines of
+  that label each saw, so a rare label trained on one device keeps its whole update; plain averaging
+  (`merge="mean"`) divides it by the number of devices (on a test with 10 labels of 40 lines next to 10
+  large ones, 4 devices: rare-label recall 0.53 with "touched", 0.16 with "mean", 0.61 on one device). The C++ trainer (`train_supervised`,
   `fasttext supervised`) is unchanged and stays the fastest on CPU. Losses: softmax, hs, ova.
 
 These training options are off by default and are not stored in the model.

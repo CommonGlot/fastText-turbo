@@ -27,8 +27,11 @@
 # learning rate up over the first share of training.
 #
 # Several devices (device=["cuda:0", "cuda:1", ...] or "cuda:all"): local SGD. Each device trains a copy of the model
-# on its share of the examples; every sync_every updates the copies are averaged. The learning-rate schedule counts
-# the tokens of all devices.
+# on its share of the examples; every sync_every updates the copies are merged. merge="touched" (default): an input row
+# gets the mean change of the copies that changed it, and an output (label) row the changes of the copies weighted by
+# how many lines of that label each saw, so a rare label or n-gram seen on one device keeps its whole update;
+# merge="mean": plain averaging (which divides such updates by the number of devices). The learning-rate schedule
+# counts the tokens of all devices.
 #
 # PyTorch is needed only here: pip install fasttext-turbo[gpu].
 
@@ -69,11 +72,17 @@ def _devices(torch, device):
 class _Replica:
     """One copy of the model on one device, and its update step."""
 
-    def __init__(self, torch, dev, inp, out, loss, tree, optimizer):
+    def __init__(self, torch, dev, inp, out, loss, tree, optimizer, track=False):
         self.torch, self.dev, self.loss, self.optimizer = torch, dev, loss, optimizer
         self.emb = torch.nn.EmbeddingBag.from_pretrained(
             torch.from_numpy(inp.copy()), freeze=False, mode="mean", sparse=True).to(dev)
         self.W = torch.nn.Parameter(torch.from_numpy(out.copy()).to(dev))
+        # for merge="touched": the weights at the last merge and the lines per label seen since
+        self.track = track
+        if track:
+            self.start_emb = self.emb.weight.detach().clone()
+            self.start_W = self.W.detach().clone()
+            self.pos = torch.zeros(out.shape[0], device=dev)
         if optimizer == "adagrad":
             self.opts = [torch.optim.Adagrad([self.emb.weight], lr=1.0), torch.optim.Adagrad([self.W], lr=1.0)]
         elif optimizer == "adam":
@@ -130,6 +139,9 @@ class _Replica:
             Y = torch.zeros((b, self.W.shape[0]), device=self.dev)
             Y[d["rows"], d["cols"]] = 1.0
             loss = F.binary_cross_entropy_with_logits(h @ self.W.t(), Y, reduction="sum")
+        if self.track:
+            y = d["y"] if self.loss != "ova" else d["cols"]
+            self.pos += torch.bincount(y, minlength=self.pos.shape[0]).to(self.pos.dtype)
         self.emb.weight.grad = None
         self.W.grad = None
         if self.opts is not None:
@@ -153,7 +165,7 @@ class _Replica:
 
 
 def _average(torch, replicas):
-    """Set every replica's weights to the mean of all replicas (on the first replica's device)."""
+    """merge="mean": set every replica's weights to the mean of all replicas (on the first replica's device)."""
     with torch.no_grad():
         for get in (lambda r: r.emb.weight, lambda r: r.W):
             acc = get(replicas[0]).detach().clone()
@@ -164,9 +176,40 @@ def _average(torch, replicas):
                 get(r).copy_(acc.to(r.dev))
 
 
+def _merge_touched(torch, replicas):
+    """merge="touched": from the weights at the last merge, add for every input row the mean change of the replicas
+    that changed it, and for every label row the replicas' changes weighted by the lines of that label each saw
+    (plain mean when none saw one). A rare label or n-gram trained on one device keeps its whole update."""
+    with torch.no_grad():
+        r0 = replicas[0]
+        dev0 = r0.dev
+        # input matrix
+        start = r0.start_emb
+        acc = torch.zeros_like(start)
+        cnt = torch.zeros(start.shape[0], device=dev0)
+        for r in replicas:
+            delta = (r.emb.weight.detach() - r.start_emb).to(dev0)
+            acc += delta
+            cnt += (delta != 0).any(1).to(cnt.dtype)
+        new_emb = start + acc / cnt.clamp(min=1).unsqueeze(1)
+        # output matrix
+        pos = torch.stack([r.pos.to(dev0) for r in replicas])  # [replicas, labels]
+        tot = pos.sum(0)
+        w = torch.where(tot > 0, pos / tot.clamp(min=1), torch.full_like(pos, 1.0 / len(replicas)))
+        new_W = r0.start_W.clone()
+        for i, r in enumerate(replicas):
+            new_W += w[i].unsqueeze(1) * (r.W.detach() - r.start_W).to(dev0)
+        for r in replicas:
+            r.emb.weight.copy_(new_emb.to(r.dev))
+            r.W.copy_(new_W.to(r.dev))
+            r.start_emb.copy_(r.emb.weight)
+            r.start_W.copy_(r.W)
+            r.pos.zero_()
+
+
 def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, output_lr_scale=None,
                            row_update="mean", sync_every=200, optimizer="sgd", warmup=0.01, dictionary=None,
-                           **kwargs):
+                           merge="touched", **kwargs):
     """Train a supervised model with PyTorch and return it as a fastText model.
 
     Takes the arguments of train_supervised (input, lr, dim, epoch, minCount, minn, maxn, wordNgrams, bucket,
@@ -186,6 +229,7 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
       warmup: share of training over which the learning rate ramps up from 0 before the linear decay (default 0.01),
       dictionary: a file to cache the dictionary in: read when it was built from the same input file with the same
         dictionary settings, otherwise built (single-threaded, minutes on large corpora) and written there.
+      merge: with several devices, "touched" (default) or "mean" (see the module notes).
       workers defaults to 3 C++ feed threads per device (one thread makes ~70k examples/s with crops; a T4 trains
         ~120-150k/s).
     """
@@ -208,6 +252,8 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
         raise ValueError('optimizer must be "sgd", "adagrad" or "adam"')
     if not 0.0 <= warmup < 1.0:
         raise ValueError("warmup must be in [0, 1)")
+    if merge not in ("touched", "mean"):
+        raise ValueError('merge must be "touched" or "mean"')
     ft = _ft._FastText(args=a)
     ft.f.prepareTraining(a, dictionary or "")
     a = ft.f.getArgs()
@@ -220,7 +266,9 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
     inp = np.array(ft.f.getInputMatrix(), copy=True)  # fastText's own initialization (uniform +-1/dim)
     out = np.array(ft.f.getOutputMatrix(), copy=True)  # zeros, [labels, dim]
     tree = ft.f.hierarchicalSoftmaxTree() if loss == "hs" else None
-    replicas = [_Replica(torch, d, inp, out, loss, tree, optimizer) for d in devs]
+    track = len(devs) > 1 and merge == "touched"
+    replicas = [_Replica(torch, d, inp, out, loss, tree, optimizer, track) for d in devs]
+    merge_fn = _merge_touched if track else _average
 
     n_workers = max(1, int(workers or 3 * len(devs)))
     q = queue.Queue(maxsize=4 * n_workers + 2 * len(devs))
@@ -247,7 +295,7 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
     lock = threading.Lock()
     state = {"seen": 0, "loss": None, "error": None, "next_report": max(1, int(total // 50))}
     t0 = time.time()
-    barrier = threading.Barrier(len(replicas), action=lambda: _average(torch, replicas)) if len(replicas) > 1 else None
+    barrier = threading.Barrier(len(replicas), action=lambda: merge_fn(torch, replicas)) if len(replicas) > 1 else None
 
     def prefetch(r):
         """Moves batches from the shared feed queue to this replica's device ahead of the step."""
@@ -335,7 +383,7 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
             for t in trainers:
                 t.join()
             if state["error"] is None:
-                _average(torch, replicas)
+                merge_fn(torch, replicas)
     finally:
         stop.set()
         for t in feeders + prefetchers:

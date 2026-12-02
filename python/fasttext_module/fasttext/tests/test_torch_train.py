@@ -107,7 +107,16 @@ class TestTorchTrain(unittest.TestCase):
         cpp = fasttext.train_supervised(**self.kw).test(self.test)[1]
         self.assertGreater(m.test(self.test)[1], cpp - 0.03)
 
+    def test_merge_modes(self):
+        cpp = fasttext.train_supervised(**self.kw).test(self.test)[1]
+        for merge in ("touched", "mean"):
+            m = fasttext.train_supervised_torch(**self.kw, batch_size=64, device=["cpu", "cpu"], sync_every=20,
+                                                merge=merge)
+            self.assertGreater(m.test(self.test)[1], cpp - 0.03, merge)
+
     def test_rejects_unsupported(self):
+        with self.assertRaises(ValueError):
+            fasttext.train_supervised_torch(**self.kw, device="cpu", merge="nope")
         with self.assertRaises(NotImplementedError):
             fasttext.train_supervised_torch(**dict(self.kw, loss="ns"), device="cpu")
         with self.assertRaises(ValueError):
