@@ -176,23 +176,30 @@ def _average(torch, replicas):
                 get(r).copy_(acc.to(r.dev))
 
 
-def _merge_touched(torch, replicas):
+def _merge_touched(torch, replicas, block=262144):
     """merge="touched": from the weights at the last merge, add for every input row the mean change of the replicas
     that changed it, and for every label row the replicas' changes weighted by the lines of that label each saw
-    (plain mean when none saw one). A rare label or n-gram trained on one device keeps its whole update."""
+    (plain mean when none saw one). A rare label or n-gram trained on one device keeps its whole update. The input
+    matrix is merged in blocks of rows, so the merge needs little memory beyond the copies themselves."""
     with torch.no_grad():
         r0 = replicas[0]
         dev0 = r0.dev
-        # input matrix
-        start = r0.start_emb
-        acc = torch.zeros_like(start)
-        cnt = torch.zeros(start.shape[0], device=dev0)
-        for r in replicas:
-            delta = (r.emb.weight.detach() - r.start_emb).to(dev0)
-            acc += delta
-            cnt += (delta != 0).any(1).to(cnt.dtype)
-        new_emb = start + acc / cnt.clamp(min=1).unsqueeze(1)
-        # output matrix
+        rows = r0.emb.weight.shape[0]
+        for a in range(0, rows, block):
+            b = min(rows, a + block)
+            start = r0.start_emb[a:b]
+            acc = torch.zeros_like(start)
+            cnt = torch.zeros(b - a, device=dev0)
+            for r in replicas:
+                delta = (r.emb.weight[a:b] - r.start_emb[a:b]).to(dev0)
+                acc += delta
+                cnt += (delta != 0).any(1).to(cnt.dtype)
+                del delta
+            new = start + acc / cnt.clamp(min=1).unsqueeze(1)
+            for r in replicas:
+                r.emb.weight[a:b].copy_(new.to(r.dev))
+                r.start_emb[a:b].copy_(new.to(r.dev))
+            del acc, cnt, new
         pos = torch.stack([r.pos.to(dev0) for r in replicas])  # [replicas, labels]
         tot = pos.sum(0)
         w = torch.where(tot > 0, pos / tot.clamp(min=1), torch.full_like(pos, 1.0 / len(replicas)))
@@ -200,12 +207,9 @@ def _merge_touched(torch, replicas):
         for i, r in enumerate(replicas):
             new_W += w[i].unsqueeze(1) * (r.W.detach() - r.start_W).to(dev0)
         for r in replicas:
-            r.emb.weight.copy_(new_emb.to(r.dev))
             r.W.copy_(new_W.to(r.dev))
-            r.start_emb.copy_(r.emb.weight)
             r.start_W.copy_(r.W)
             r.pos.zero_()
-
 
 def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, output_lr_scale=None,
                            row_update="mean", sync_every=200, optimizer="sgd", warmup=0.01, dictionary=None,
