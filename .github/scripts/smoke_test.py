@@ -63,6 +63,23 @@ with tempfile.TemporaryDirectory() as root:
             labels_c, probs_c = again.predict(lines, k=3, threads=2)
             assert [list(x) for x in labels_g] == [list(x) for x in labels_c]
             assert max((np.abs(a - b).max() if len(a) else 0.0) for a, b in zip(probs_g, probs_c)) < 1e-4
+    # Hierarchical softmax: the pruned top-k search gives the labels of the full ranking (k=-1).
+    hs_train = os.path.join(root, "hs.txt")
+    rng = np.random.default_rng(3)
+    words = ["w%d" % i for i in range(300)]
+    with open(hs_train, "w", encoding="utf-8") as f:
+        for i in range(3000):
+            label = int(rng.integers(40))
+            ws = rng.choice(words[label * 5:label * 5 + 60], 6)
+            f.write("__label__l%d %s\n" % (label, " ".join(ws)))
+    hs = fasttext.train_supervised(input=hs_train, loss="hs", dim=8, epoch=3, thread=1, verbose=0)
+    for i in range(300):
+        t = " ".join(rng.choice(words, 4))
+        full_l, full_p = hs.predict(t, k=-1)
+        for k in (1, 3):
+            l, p = hs.predict(t, k=k)
+            assert list(l) == list(full_l[:k]), (t, l, full_l[:k])
+            assert np.allclose(p, full_p[:k]), (p, full_p[:k])
     try:
         fasttext.train_supervised(input=train, crop_prob=1.5, verbose=0)
     except ValueError:

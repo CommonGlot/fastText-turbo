@@ -322,8 +322,15 @@ void HierarchicalSoftmaxLoss::dfs(
   real f = wo_->dotRow(hidden, node - osz_);
   f = 1. / (1 + std::exp(-f));
 
-  dfs(k, threshold, tree_[node].left, score + std_log(1.0 - f), heap, hidden);
-  dfs(k, threshold, tree_[node].right, score + std_log(f), heap, hidden);
+  // The more probable child first: the first leaf reached is then the greedy path's leaf, so the bound
+  // heap.front() is tight early and most of the tree is pruned. The search stays exact (same top-k).
+  if (f > 0.5) {
+    dfs(k, threshold, tree_[node].right, score + std_log(f), heap, hidden);
+    dfs(k, threshold, tree_[node].left, score + std_log(1.0 - f), heap, hidden);
+  } else {
+    dfs(k, threshold, tree_[node].left, score + std_log(1.0 - f), heap, hidden);
+    dfs(k, threshold, tree_[node].right, score + std_log(f), heap, hidden);
+  }
 }
 
 SoftmaxLoss::SoftmaxLoss(std::shared_ptr<Matrix>& wo) : Loss(wo) {}

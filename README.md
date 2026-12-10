@@ -14,6 +14,11 @@ same `import fasttext`, command line and model files, and:
   one x86 core), and models of any width from two registers to 320
   (e.g. fastText's default 100) average their input rows in registers, as the
   widths 16-512 that fastText special-cases already did; same output.
+- **Faster hierarchical softmax (`-loss hs`):** the top-k search visits the more
+  probable child of each node first, so most of the tree is pruned early; the
+  search stays exact (same top-1 on every line we tried). GlotLID v4 small
+  (dimension 16, 2,448 labels) predicts 18% faster on full lines and 56% faster
+  on 20-character lines; lid.176 gains too.
 - **Multi-threaded prediction:** `fasttext predict model.bin input.txt k th threads`,
   output in input order. In Python, `model.predict(list_of_lines, k, threshold,
   threads=8)` scores the list in batches shared among the threads, without the
