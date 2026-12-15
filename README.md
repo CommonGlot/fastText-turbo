@@ -8,7 +8,7 @@ files, and adds faster prediction and a few training options.
 - **Same labels, faster:** about 4x on one x86 core, 1.7x on Apple silicon.
 - **Faster hierarchical softmax and `.ftz`.**
 - **Multi-threaded prediction**, output in input order.
-- **GPU prediction** on one or more GPUs: one L40S is 7.8x 48 CPU threads.
+- **GPU prediction** on one or more GPUs: with 48 threads, one L40S is 7.8x the CPU alone.
 - **Short-text training:** `-crop`, `-normProb`.
 - **Training with PyTorch** on GPUs.
 - **Wheels** for Linux, macOS, Windows; Python 3.9-3.15.
