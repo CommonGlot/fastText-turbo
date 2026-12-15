@@ -57,8 +57,8 @@ pip install "fasttext-turbo[gpu]"   # also installs PyTorch, for GPU prediction 
 - [GlotLID](https://huggingface.co/cis-lmu/glotlid) is a language identifier trained with fastText-turbo.
 - fastText's documentation applies: [tutorials](https://fasttext.cc/docs/en/supervised-tutorial.html),
   [options](https://fasttext.cc/docs/en/options.html), [Python module](https://fasttext.cc/docs/en/python-module.html),
-  [FAQ](https://fasttext.cc/docs/en/faqs.html) and [cheatsheet](https://fasttext.cc/docs/en/cheatsheet.html)
-  (also in `docs/`). This README covers what fastText-turbo adds.
+  [FAQ](https://fasttext.cc/docs/en/faqs.html) and [cheatsheet](https://fasttext.cc/docs/en/cheatsheet.html).
+  This README covers what fastText-turbo adds.
 
 ## Requirements
 

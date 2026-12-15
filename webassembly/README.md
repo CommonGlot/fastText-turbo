@@ -1,4 +1,4 @@
- fastText [![CircleCI](https://circleci.com/gh/facebookresearch/fastText/tree/master.svg?style=svg)](https://circleci.com/gh/facebookresearch/fastText/tree/master)
+# fastText-turbo in WebAssembly
 
 [fastText](https://fasttext.cc/) is a library for efficient learning of word representations and sentence classification.
 
@@ -22,15 +22,15 @@ Make sure you activated the PATH for emscripten:
 $ source /path/to/emsdk/emsdk_env.sh
 ```
 
-Clone our [repository](https://github.com/facebookresearch/fastText/).
+Clone the [repository](https://github.com/CommonGlot/fastText-turbo).
 
 ```bash
-$ git clone git@github.com:facebookresearch/fastText.git
+$ git clone https://github.com/CommonGlot/fastText-turbo.git
 ```
 
 Build WebAssembly binaries:
 ```bash
-$ cd fastText
+$ cd fastText-turbo
 $ make wasm
 ```
 
