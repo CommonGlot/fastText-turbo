@@ -8,7 +8,9 @@ data
 /fasttext
 build/
 result
-website/node_modules/
+webassembly/fasttext_wasm.js
+webassembly/fasttext_wasm.wasm
+__pycache__/
 package-lock.json
 node_modules/
 *.egg-info/

@@ -7,18 +7,13 @@
  */
 
 import fastTextModularized from './fasttext_wasm.js';
-const fastTextModule = fastTextModularized();
+// The factory returns a Promise (Emscripten 3.1 and later): wait for the module once, here.
+const fastTextModule = await fastTextModularized();
 
-let postRunFunc = null;
+// Kept for old pages: the module is ready when this file has loaded, so `func` runs at once.
 const addOnPostRun = function(func) {
-  postRunFunc = func;
+  Promise.resolve().then(func);
 };
-
-fastTextModule.addOnPostRun(() => {
-  if (postRunFunc) {
-    postRunFunc();
-  }
-});
 
 const thisModule = this;
 const trainFileInWasmFs = 'train.txt';
