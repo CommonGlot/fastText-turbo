@@ -1,318 +1,298 @@
 # fastText-turbo
 
-A fork of [fastText](https://github.com/facebookresearch/fastText) with the
-same `import fasttext`, command line and model files, and:
+A fork of [fastText](https://github.com/facebookresearch/fastText), a library for word representations
+and text classification. It keeps fastText's Python module (`import fasttext`), command line and model
+files, and adds faster prediction and a few training options.
 
-- **Same models and labels:** trained models are byte-identical to
-  fastText's and load in either; predictions give the same labels, with
-  probabilities within about 1e-5 on x86 and byte-identical on ARM.
-- **Faster prediction:** on one CPU core, GlotLID v3 (dimension 256) about
-  4x on x86 and 1.7x on Apple silicon; a dimension-64 model 2.6x on x86.
-  Quantized `.ftz` models decode their rows in an unrolled loop and sum a
-  line's rows one subquantizer at a time (each sum in a register), about 1.4x
-  and then 1.2x faster than in 0.1.0 (GlotLID .ftz: 8.1k -> 9.8k lines/s on
-  one x86 core), and models of any width from two registers to 320
-  (e.g. fastText's default 100) average their input rows in registers, as the
-  widths 16-512 that fastText special-cases already did; same output.
-- **Faster hierarchical softmax (`-loss hs`):** the top-k search visits the more
-  probable child of each node first, so most of the tree is pruned early; the
-  search stays exact (same top-1 on every line we tried). GlotLID v4 small
-  (dimension 16, 2,448 labels) predicts 18% faster on full lines and 56% faster
-  on 20-character lines; lid.176 gains too.
-- **Multi-threaded prediction:** `fasttext predict model.bin input.txt k th threads`,
-  output in input order. In Python, `model.predict(list_of_lines, k, threshold,
-  threads=8)` scores the list in batches shared among the threads, without the
-  GIL; the output is the same as one line at a time. On GlotLID (dimension 96,
-  2,060 labels) and 100k lines, a list is 1.4x faster than one call per line
-  with one thread and 8.6x with eight.
-- **GPU prediction:** `model.predict(list_of_lines, k, threshold, threads=48, device="cuda")`
-  (or `device=["cuda:0", "cuda:1"]`, `device="mps"` on Apple silicon, or any PyTorch device) scores a list on GPUs for softmax
-  models: the CPU computes each line's features in C++ threads and each device averages the input
-  rows and applies the output layer. The batch size follows each device's free memory (or
-  `batch_size=`), and a batch that runs out of memory is split and retried. Labels are the CPU's;
-  probabilities differ in the last float digits. GlotLID v4 on CommonLID: 143k lines/s on 48 CPU
-  threads, 390k with two Tesla T4s; on an Apple M4 Pro, 149k on its 12 CPU threads and 258k on its
-  GPU (`device="mps"`). Needs PyTorch: `pip install fasttext-turbo[gpu]`.
-- **NumPy 1 and 2:** the `copy=False` calls that fail on NumPy 2 are fixed.
-- **Short-text training:** `-cropProb`, `-cropMin`, `-cropMax`,
-  `-cropUnit char|word` train on random spans of each line. `-crop unit:prob:min:max`
-  (repeatable) adds more kinds of span, each line being cut by at most one, e.g.
-  `-crop char:0.30:10:40 -crop word:0.10:2:5` (Python: `crop=["char:0.30:10:40", "word:0.10:2:5"]`).
-  For language identification this mixture beat a single kind of span on CommonLID and on
-  short-text calibration. With only the `-crop*` options above, models are byte-identical to before.
-- **Normalized-text training:** `-normProb` trains on lines lowercased and
-  stripped of punctuation and digits, like the CommonLID input cleaner.
-- **Prebuilt wheels** for Linux, macOS and Windows, Python 3.9-3.15.
+- **Same models:** with the new options off, training gives byte-identical models to fastText. Models
+  load in either library.
+- **Same labels, faster:** predictions give fastText's labels, with probabilities within about 1e-5 on
+  x86 and byte-identical on ARM. On one CPU core, GlotLID v3 (dimension 256) predicts about 4x faster on
+  x86 and 1.7x faster on Apple silicon; a dimension-64 model 2.6x on x86.
+- **Faster hierarchical softmax and `.ftz`:** the `-loss hs` search stays exact and visits the more
+  probable child first. A GlotLID v4 small model (dimension 16, 2,448 labels) predicts 18% faster on
+  full lines and 56% faster on 20-character lines. Quantized models: GlotLID `.ftz` 8.1k -> 9.8k lines/s.
+- **Multi-threaded prediction:** on the command line and for Python lists, output in input order.
+- **GPU prediction:** CUDA or Apple silicon, through PyTorch.
+- **Short-text training:** `-crop` trains on random spans of each line; `-normProb` on normalized lines.
+- **Training with PyTorch:** one or more GPUs, writing ordinary fastText models.
+- **Wheels** for Linux, macOS and Windows, Python 3.9-3.15, NumPy 1 and 2.
 
-- **Training with PyTorch** (optional, `pip install fasttext-turbo[gpu]`):
-  `fasttext.train_supervised_torch(...)` takes the arguments of `train_supervised` plus `device`
-  (`"cuda"`, `"mps"`, `"cpu"`, a list of devices or `"cuda:all"`), `batch_size`, `workers`,
-  `output_lr_scale`, `row_update` and `sync_every`, and returns an
-  ordinary fastText model: the dictionary, the examples (tokens, n-gram ids, crops, normalization, target
-  labels) and the saved file all come from the C++ library, so the model loads in fastText-turbo and in
-  original fastText. On a 10-label test with 600k training lines it reached P@1 0.809 against 0.813 for the
-  C++ trainer at batch sizes 256–4096; with batch 1024, softmax 0.813 (C++ 0.812), hierarchical softmax 0.755
-  (0.742), one-vs-all 0.813 (0.804). Several devices train copies of the model on their share of the data and
-  merge them every `sync_every` updates (local SGD). The default `merge="touched"` gives each input row the mean
-  change of the copies that changed it and each label row the copies' changes weighted by how many lines of
-  that label each saw, so a rare label trained on one device keeps its whole update; plain averaging
-  (`merge="mean"`) divides it by the number of devices (on a test with 10 labels of 40 lines next to 10
-  large ones, 4 devices: rare-label recall 0.53 with "touched", 0.16 with "mean", 0.61 on one device). The C++ trainer (`train_supervised`,
-  `fasttext supervised`) is unchanged and stays the fastest on CPU. Losses: softmax, hs, ova.
-
-These training options are off by default and are not stored in the model.
-How it works and full benchmarks:
+How it works and the full benchmarks:
 [Fast Inference for fastText](https://commonglot.github.io/blog/fasttext-turbo.html).
 
+## Table of contents
+
+* [Installation](#installation)
+* [Resources](#resources)
+* [Requirements](#requirements)
+* [Building fastText-turbo](#building-fasttext-turbo)
+* [Example use cases](#example-use-cases)
+   * [Text classification](#text-classification)
+   * [Language identification](#language-identification)
+   * [Multi-threaded prediction](#multi-threaded-prediction)
+   * [GPU prediction](#gpu-prediction)
+   * [Training on short text](#training-on-short-text)
+   * [Training on normalized text](#training-on-normalized-text)
+   * [Training with PyTorch](#training-with-pytorch)
+   * [Quantization](#quantization)
+   * [Word representation learning](#word-representation-learning)
+* [Full documentation](#full-documentation)
+* [References](#references)
+* [Contributing](#contributing)
+* [License](#license)
+
+## Installation
+
 ```bash
-pip uninstall fasttext   # both packages install the `fasttext` module
+pip uninstall fasttext          # both packages install the `fasttext` module
 pip install fasttext-turbo
+pip install "fasttext-turbo[gpu]"   # also installs PyTorch, for GPU prediction and PyTorch training
 ```
 
-Usage is the same as fastText: the Python module is still `fasttext` and the
-command-line tool is still `fasttext`, so existing code works unchanged.
+- Existing code works unchanged: the module is still `fasttext`, the command is still `fasttext`.
+- PyPI has 0.1.1. `-crop`, PyTorch training and the faster hierarchical softmax are in 0.1.2. Until 0.1.2
+  is on PyPI, install it from GitHub: `pip install git+https://github.com/CommonGlot/fastText-turbo.git`.
+
+## Resources
+
+- fastText's models work as they are: [English word vectors](https://fasttext.cc/docs/en/english-vectors.html),
+  [word vectors for 157 languages](https://fasttext.cc/docs/en/crawl-vectors.html),
+  [language identification](https://fasttext.cc/docs/en/language-identification.html) (`lid.176.bin`) and
+  [supervised models](https://fasttext.cc/docs/en/supervised-models.html).
+- [GlotLID](https://huggingface.co/cis-lmu/glotlid) is a language identifier trained with fastText-turbo.
+- fastText's documentation applies: [tutorials](https://fasttext.cc/docs/en/supervised-tutorial.html),
+  [options](https://fasttext.cc/docs/en/options.html), [Python module](https://fasttext.cc/docs/en/python-module.html),
+  [FAQ](https://fasttext.cc/docs/en/faqs.html) and [cheatsheet](https://fasttext.cc/docs/en/cheatsheet.html)
+  (also in `docs/`). This README covers what fastText-turbo adds.
+
+## Requirements
+
+- Wheels: Python 3.9-3.15 and NumPy 1 or 2. Nothing to compile.
+- From source: a C++17 compiler (GCC or Clang; MSVC on Windows) and `make`, or CMake 3.8 or newer.
+- Python from source: also pybind11 2.12 or newer (installed by `pip install .`).
+- GPU prediction and PyTorch training: PyTorch, with CUDA or Apple silicon (`mps`).
+
+## Building fastText-turbo
+
+### Getting the source code
+
+```bash
+git clone https://github.com/CommonGlot/fastText-turbo.git
+cd fastText-turbo
+```
+
+### Building with make (preferred)
+
+```bash
+make opt
+```
+
+- Builds the command-line tool `./fasttext` with `-O3 -march=native`.
+- `-march=native` makes the binary fast on this CPU; it may not run on older CPUs.
+- On x86 such a build is faster than the generic wheels. GlotLID v4 on one core: 4.2x faster than
+  official fastText with `make opt`, 2.7x with generic SSE flags.
+- Plain `make` builds without `-O3`; `make debug` builds for a debugger.
+
+### Building with cmake
+
+```bash
+mkdir build && cd build && cmake ..
+make && make install
+```
+
+- Builds the `fasttext` binary and the libraries (shared, static, PIC), also with `-O3 -march=native`.
+
+### Building for Python
+
+```bash
+pip install .
+```
+
+- Builds the Python module with your Python's default flags, like the wheels.
+
+## Example use cases
+
+### Text classification
+
+Train a classifier:
+
+```bash
+./fasttext supervised -input train.txt -output model
+```
+
+- `train.txt` has one example per line: its labels, then its text. Labels are words that start with
+  `__label__`, e.g. `__label__fra_Latn Bonjour tout le monde`.
+- Writes `model.bin` (the model) and `model.vec` (the word vectors).
+
+Evaluate it:
+
+```bash
+./fasttext test model.bin test.txt k
+./fasttext test-label model.bin test.txt k
+```
+
+- `test` prints the number of lines `N`, precision at k `P@k` and recall at k `R@k`; `k` is optional (1).
+- `test-label` prints F1, precision and recall for every label.
+
+Predict:
+
+```bash
+./fasttext predict model.bin input.txt k
+./fasttext predict-prob model.bin input.txt k
+```
+
+- One line of text per line of `input.txt` (`-` reads from standard input).
+- Prints the k most probable labels of each line; `predict-prob` adds their probabilities.
+
+Sentence vectors (the mean of the line's word and n-gram vectors):
+
+```bash
+./fasttext print-sentence-vectors model.bin < text.txt
+```
+
+### Language identification
+
+```python
+import fasttext
+from huggingface_hub import hf_hub_download
+
+model = fasttext.load_model(hf_hub_download("cis-lmu/glotlid", "model.bin"))
+labels, probs = model.predict("Bonjour tout le monde", k=3)
+```
+
+- A string gives one prediction; its line breaks count as spaces.
+- `k` is the number of labels returned; `threshold=` drops labels below that probability.
+- Any fastText model works the same way, e.g. `lid.176.bin`.
+
+### Multi-threaded prediction
+
+Python:
+
+```python
+labels, probs = model.predict(list_of_lines, k=1, threads=8)
+```
+
+- A list gives one prediction per item, in the same order.
+- The list is scored in batches shared among `threads` threads, without the GIL.
+- The output is the same as one call per line. With GlotLID (dimension 96, 2,060 labels) and 100k
+  lines: 1.4x faster than one call per line with one thread, 8.6x with eight.
+
+Command line:
+
+```bash
+./fasttext predict-prob model.bin input.txt 1 0.0 8
+```
+
+- The arguments after the input file are `k`, the probability threshold and the number of threads.
+- The output keeps the input order.
+
+### GPU prediction
+
+```python
+labels, probs = model.predict(list_of_lines, k=1, threads=16, device="cuda")
+```
+
+- `device` is `"cuda"`, `"cuda:1"`, a list such as `["cuda:0", "cuda:1"]`, `"mps"` (Apple silicon) or any
+  PyTorch device.
+- The CPU computes each line's features with `threads` threads; each device averages the input rows and
+  applies the output layer.
+- The batch size follows each device's free memory (or `batch_size=`). A batch that runs out of memory
+  is split and retried.
+- Labels are the CPU's; probabilities differ in the last float digits.
+- Needs PyTorch, a list of lines, and an unquantized softmax model (`-loss softmax`, `.bin`).
+- GlotLID v4 on CommonLID: 143k lines/s on 48 CPU threads, 390k with two Tesla T4s. Apple M4 Pro: 149k
+  on its 12 CPU threads, 258k on its GPU.
+
+### Training on short text
+
+```bash
+./fasttext supervised -input train.txt -output model -crop char:0.30:10:40 -crop word:0.10:2:5
+```
+
+- Each `-crop unit:prob:min:max` is one kind of span. `unit` is `char` or `word`.
+- Every time a line is read in training, one random draw picks at most one kind. Here: with probability
+  0.30 the model sees a random span of 10-40 characters of the line, with probability 0.10 a span of 2-5
+  words, otherwise the whole line.
+- The span length is drawn uniformly from `min` to `max`. A line shorter than that is kept whole.
+- Characters are counted in the words joined by single spaces, so a character span can start or end
+  inside a word.
+- The probabilities must add up to 1 or less. Labels stay the same.
+- One kind can also be given as `-cropProb 0.3 -cropMin 10 -cropMax 40 -cropUnit char` (needs
+  `1 <= cropMin <= cropMax`).
+- Python: `train_supervised(..., crop=["char:0.30:10:40", "word:0.10:2:5"])`, or `crop_prob`,
+  `crop_min`, `crop_max`, `crop_unit`.
+- For language identification, this mix beat a single kind of span on CommonLID and on short-text
+  calibration.
+
+### Training on normalized text
+
+```bash
+./fasttext supervised -input train.txt -output model -normProb 0.1
+```
+
+- With probability `normProb` a line is lowercased and its punctuation and digits are removed, as the
+  CommonLID input cleaner does. This happens after any crop.
+- The model then also works on input cleaned that way.
+- Python: `norm_prob=0.1`.
+- The training options above are off by default and are not stored in the model.
+
+### Training with PyTorch
 
 ```python
 import fasttext
 
-model = fasttext.load_model("lid.176.bin")   # any fastText model
-labels, probs = model.predict("Bonjour tout le monde", k=2)
+model = fasttext.train_supervised_torch(input="train.txt", dim=96, minn=2, maxn=5, epoch=2,
+                                        device="cuda:all", batch_size=1024)
+model.save_model("model.bin")
 ```
 
-The rest of this README is fastText's.
+- Takes the arguments of `train_supervised`; losses `softmax`, `hs` and `ova`; no autotune.
+- Returns an ordinary fastText model. The dictionary, the examples (crops and normalization included) and
+  the saved file come from the C++ library, so the model also loads in original fastText.
+- `device`: `"cuda"`, `"mps"`, `"cpu"`, a list of devices, or `"cuda:all"` for every GPU.
+- `batch_size`: examples per update and device. `workers`: C++ threads that read examples.
+- `optimizer`: `"sgd"` (fastText's update, default), `"adagrad"` or `"adam"`; `warmup`: share of training
+  with a rising learning rate.
+- Several devices train copies of the model and merge them every `sync_every` updates. The default
+  `merge="touched"` keeps the whole update of a rare label trained on one device; `merge="mean"` divides it
+  by the number of devices.
+- `dictionary="dict.bin"` caches the dictionary for the next run on the same input.
+- Accuracy is close to the C++ trainer's: on a 10-label test with 600k lines, P@1 0.813 with softmax (C++
+  0.812), 0.755 with hs (0.742), 0.813 with ova (0.804).
+- The C++ trainer (`train_supervised`, `fasttext supervised`) is unchanged and stays the fastest on CPU.
 
-# fastText
-[fastText](https://fasttext.cc/) is a library for efficient learning of word representations and sentence classification.
+### Quantization
 
-[![CircleCI](https://circleci.com/gh/facebookresearch/fastText/tree/master.svg?style=svg)](https://circleci.com/gh/facebookresearch/fastText/tree/master)
-
-## Table of contents
-
-* [Resources](#resources)
-   * [Models](#models)
-   * [Supplementary data](#supplementary-data)
-   * [FAQ](#faq)
-   * [Cheatsheet](#cheatsheet)
-* [Requirements](#requirements)
-* [Building fastText](#building-fasttext)
-   * [Getting the source code](#getting-the-source-code)
-   * [Building fastText using make (preferred)](#building-fasttext-using-make-preferred)
-   * [Building fastText using cmake](#building-fasttext-using-cmake)
-   * [Building fastText for Python](#building-fasttext-for-python)
-* [Example use cases](#example-use-cases)
-   * [Word representation learning](#word-representation-learning)
-   * [Obtaining word vectors for out-of-vocabulary words](#obtaining-word-vectors-for-out-of-vocabulary-words)
-   * [Text classification](#text-classification)
-* [Full documentation](#full-documentation)
-* [References](#references)
-   * [Enriching Word Vectors with Subword Information](#enriching-word-vectors-with-subword-information)
-   * [Bag of Tricks for Efficient Text Classification](#bag-of-tricks-for-efficient-text-classification)
-   * [FastText.zip: Compressing text classification models](#fasttextzip-compressing-text-classification-models)
-* [Join the fastText community](#join-the-fasttext-community)
-* [License](#license)
-
-## Resources
-
-### Models
-- Recent state-of-the-art [English word vectors](https://fasttext.cc/docs/en/english-vectors.html).
-- Word vectors for [157 languages trained on Wikipedia and Crawl](https://github.com/facebookresearch/fastText/blob/master/docs/crawl-vectors.md).
-- Models for [language identification](https://fasttext.cc/docs/en/language-identification.html#content) and [various supervised tasks](https://fasttext.cc/docs/en/supervised-models.html#content).
-
-### Supplementary data
-- The preprocessed [YFCC100M data](https://fasttext.cc/docs/en/dataset.html#content) used in [2].
-
-### FAQ
-
-You can find [answers to frequently asked questions](https://fasttext.cc/docs/en/faqs.html#content) on our [website](https://fasttext.cc/).
-
-### Cheatsheet
-
-We also provide a [cheatsheet](https://fasttext.cc/docs/en/cheatsheet.html#content) full of useful one-liners.
-
-## Requirements
-
-We are continuously building and testing our library, CLI and Python bindings under various docker images using [circleci](https://circleci.com/).
-
-Generally, **fastText** builds on modern Mac OS and Linux distributions.
-Since it uses some C++11 features, it requires a compiler with good C++11 support.
-These include :
-
-* (g++-4.7.2 or newer) or (clang-3.3 or newer)
-
-Compilation is carried out using a Makefile, so you will need to have a working **make**.
-If you want to use **cmake** you need at least version 2.8.9.
-
-One of the oldest distributions we successfully built and tested the CLI under is [Debian jessie](https://www.debian.org/releases/jessie/).
-
-For the word-similarity evaluation script you will need:
-
-* Python 2.6 or newer
-* NumPy & SciPy
-
-For the python bindings (see the subdirectory python) you will need:
-
-* Python version 2.7 or >=3.4
-* NumPy & SciPy
-* [pybind11](https://github.com/pybind/pybind11)
-
-One of the oldest distributions we successfully built and tested the Python bindings under is [Debian jessie](https://www.debian.org/releases/jessie/).
-
-If these requirements make it impossible for you to use fastText, please open an issue and we will try to accommodate you.
-
-## Building fastText
-
-We discuss building the latest stable version of fastText.
-
-### Getting the source code
-
-You can find our [latest stable release](https://github.com/facebookresearch/fastText/releases/latest) in the usual place.
-
-There is also the master branch that contains all of our most recent work, but comes along with all the usual caveats of an unstable branch. You might want to use this if you are a developer or power-user.
-
-### Building fastText using make (preferred)
-
-```
-$ wget https://github.com/facebookresearch/fastText/archive/v0.9.2.zip
-$ unzip v0.9.2.zip
-$ cd fastText-0.9.2
-$ make
+```bash
+./fasttext quantize -input train.txt -output model -qnorm -retrain -cutoff 100000
+./fasttext test model.ftz test.txt
 ```
 
-This will produce object files for all the classes as well as the main binary `fasttext`.
-If you do not plan on using the default system-wide compiler, update the two macros defined at the beginning of the Makefile (CC and INCLUDES).
-
-### Building fastText using cmake
-
-For now this is not part of a release, so you will need to clone the master branch.
-
-```
-$ git clone https://github.com/facebookresearch/fastText.git
-$ cd fastText
-$ mkdir build && cd build && cmake ..
-$ make && make install
-```
-
-This will create the fasttext binary and also all relevant libraries (shared, static, PIC).
-
-### Building fastText for Python
-
-For now this is not part of a release, so you will need to clone the master branch.
-
-```
-$ git clone https://github.com/facebookresearch/fastText.git
-$ cd fastText
-$ pip install .
-```
-
-For further information and introduction see python/README.md
-
-## Example use cases
-
-This library has two main use cases: word representation learning and text classification.
-These were described in the two papers [1](#enriching-word-vectors-with-subword-information) and [2](#bag-of-tricks-for-efficient-text-classification).
+- Writes `model.ftz`, a smaller model that loses a little accuracy.
+- `-cutoff` keeps that many words and n-grams; `-retrain` then fine-tunes the model on `-input`.
+- `-qnorm` quantizes the norms separately; `-qout` also quantizes the output layer.
+- `test`, `predict` and the Python API work the same on `.ftz` models. GPU prediction does not.
 
 ### Word representation learning
 
-In order to learn word vectors, as described in [1](#enriching-word-vectors-with-subword-information), do:
-
-```
-$ ./fasttext skipgram -input data.txt -output model
-```
-
-where `data.txt` is a training file containing `UTF-8` encoded text.
-By default the word vectors will take into account character n-grams from 3 to 6 characters.
-At the end of optimization the program will save two files: `model.bin` and `model.vec`.
-`model.vec` is a text file containing the word vectors, one per line.
-`model.bin` is a binary file containing the parameters of the model along with the dictionary and all hyper parameters.
-The binary file can be used later to compute word vectors or to restart the optimization.
-
-### Obtaining word vectors for out-of-vocabulary words
-
-The previously trained model can be used to compute word vectors for out-of-vocabulary words.
-Provided you have a text file `queries.txt` containing words for which you want to compute vectors, use the following command:
-
-```
-$ ./fasttext print-word-vectors model.bin < queries.txt
+```bash
+./fasttext skipgram -input data.txt -output model
+./fasttext print-word-vectors model.bin < queries.txt
+./fasttext nn model.bin
+./fasttext analogies model.bin
 ```
 
-This will output word vectors to the standard output, one vector per line.
-This can also be used with pipes:
-
-```
-$ cat queries.txt | ./fasttext print-word-vectors model.bin
-```
-
-See the provided scripts for an example. For instance, running:
-
-```
-$ ./word-vector-example.sh
-```
-
-will compile the code, download data, compute word vectors and evaluate them on the rare words similarity dataset RW [Thang et al. 2013].
-
-### Text classification
-
-This library can also be used to train supervised text classifiers, for instance for sentiment analysis.
-In order to train a text classifier using the method described in [2](#bag-of-tricks-for-efficient-text-classification), use:
-
-```
-$ ./fasttext supervised -input train.txt -output model
-```
-
-where `train.txt` is a text file containing a training sentence per line along with the labels.
-By default, we assume that labels are words that are prefixed by the string `__label__`.
-This will output two files: `model.bin` and `model.vec`.
-Once the model was trained, you can evaluate it by computing the precision and recall at k (P@k and R@k) on a test set using:
-
-```
-$ ./fasttext test model.bin test.txt k
-```
-
-The argument `k` is optional, and is equal to `1` by default.
-
-In order to obtain the k most likely labels for a piece of text, use:
-
-```
-$ ./fasttext predict model.bin test.txt k
-```
-
-or use `predict-prob` to also get the probability for each label
-
-```
-$ ./fasttext predict-prob model.bin test.txt k
-```
-
-where `test.txt` contains a piece of text to classify per line.
-Doing so will print to the standard output the k most likely labels for each line.
-The argument `k` is optional, and equal to `1` by default.
-See `classification-example.sh` for an example use case.
-In order to reproduce results from the paper [2](#bag-of-tricks-for-efficient-text-classification), run `classification-results.sh`, this will download all the datasets and reproduce the results from Table 1.
-
-If you want to compute vector representations of sentences or paragraphs, please use:
-
-```
-$ ./fasttext print-sentence-vectors model.bin < text.txt
-```
-
-This assumes that the `text.txt` file contains the paragraphs that you want to get vectors for.
-The program will output one vector representation per line in the file.
-
-You can also quantize a supervised model to reduce its memory usage with the following command:
-
-```
-$ ./fasttext quantize -output model
-```
-This will create a `.ftz` file with a smaller memory footprint. All the standard functionality, like `test` or `predict` work the same way on the quantized models:
-```
-$ ./fasttext test model.ftz test.txt
-```
-The quantization procedure follows the steps described in [3](#fasttextzip-compressing-text-classification-models). You can
-run the script `quantization-example.sh` for an example.
-
+- `skipgram` (or `cbow`) learns vectors from the UTF-8 text in `data.txt`, with character n-grams of 3
+  to 6 characters. It writes `model.bin` and `model.vec` (one vector per line).
+- `print-word-vectors` prints a vector for each word of `queries.txt`, also for words not seen in
+  training (from their n-grams).
+- `nn` asks for a word and prints its nearest neighbors; `analogies` asks for three words.
+- `word-vector-example.sh` downloads data, trains vectors and evaluates them.
 
 ## Full documentation
 
-Invoke a command without arguments to list available arguments and their default values:
+Run a command without arguments to list its arguments and their defaults:
 
 ```
 $ ./fasttext supervised
@@ -326,8 +306,8 @@ The following arguments are optional:
   -verbose            verbosity level [2]
 
 The following arguments for the dictionary are optional:
-  -minCount           minimal number of word occurrences [1]
-  -minCountLabel      minimal number of label occurrences [0]
+  -minCount           minimal number of word occurences [1]
+  -minCountLabel      minimal number of label occurences [0]
   -wordNgrams         max length of word ngram [1]
   -bucket             number of buckets [2000000]
   -minn               min length of char ngram [0]
@@ -342,26 +322,42 @@ The following arguments for training are optional:
   -ws                 size of the context window [5]
   -epoch              number of epochs [5]
   -neg                number of negatives sampled [5]
-  -loss               loss function {ns, hs, softmax} [softmax]
-  -thread             number of threads [12]
+  -loss               loss function {ns, hs, softmax, one-vs-all} [softmax]
+  -thread             number of threads (set to 1 to ensure reproducible results) [12]
   -pretrainedVectors  pretrained word vectors for supervised learning []
-  -saveOutput         whether output params should be saved [0]
+  -saveOutput         whether output params should be saved [false]
+  -seed               random generator seed  [0]
+  -cropProb           probability of training on a random span of a line [0]
+  -cropMin            min span length [1]
+  -cropMax            max span length [0]
+  -cropUnit           span unit: char or word [char]
+  -crop               unit:prob:min:max, one more kind of span, repeatable (e.g. -crop word:0.1:1:1 -crop char:0.15:5:40); each line is cut by at most one kind []
+  -normProb           probability of training on the CommonLID-style
+                      normalized line (lowercased, without punctuation
+                      and digits) [0]
+
+The following arguments are for autotune:
+  -autotune-validation            validation file to be used for evaluation
+  -autotune-metric                metric objective {f1, f1:labelname} [f1]
+  -autotune-predictions           number of predictions used for evaluation  [1]
+  -autotune-duration              maximum duration in seconds [300]
+  -autotune-modelsize             constraint model file size [] (empty = do not quantize)
 
 The following arguments for quantization are optional:
   -cutoff             number of words and ngrams to retain [0]
-  -retrain            finetune embeddings if a cutoff is applied [0]
-  -qnorm              quantizing the norm separately [0]
-  -qout               quantizing the classifier [0]
+  -retrain            whether embeddings are finetuned if a cutoff is applied [false]
+  -qnorm              whether the norm is quantized separately [false]
+  -qout               whether the classifier is quantized [false]
   -dsub               size of each sub-vector [2]
 ```
 
-Defaults may vary by mode. (Word-representation modes `skipgram` and `cbow` use a default `-minCount` of 5.)
+- Defaults vary by mode: `skipgram` and `cbow` use `-minCount 5`, `-minn 3`, `-maxn 6`, `-lr 0.05`.
+- `./fasttext` alone lists the commands; `./fasttext predict` shows the prediction arguments.
 
 ## References
 
-Please cite [1](#enriching-word-vectors-with-subword-information) if using this code for learning word representations or [2](#bag-of-tricks-for-efficient-text-classification) if using for text classification.
-
-### Enriching Word Vectors with Subword Information
+- Cite fastText's papers: [1] for word representations, [2] for text classification, [3] for quantization.
+- fastText-turbo: [Fast Inference for fastText](https://commonglot.github.io/blog/fasttext-turbo.html).
 
 [1] P. Bojanowski\*, E. Grave\*, A. Joulin, T. Mikolov, [*Enriching Word Vectors with Subword Information*](https://arxiv.org/abs/1607.04606)
 
@@ -377,8 +373,6 @@ Please cite [1](#enriching-word-vectors-with-subword-information) if using this 
 }
 ```
 
-### Bag of Tricks for Efficient Text Classification
-
 [2] A. Joulin, E. Grave, P. Bojanowski, T. Mikolov, [*Bag of Tricks for Efficient Text Classification*](https://arxiv.org/abs/1607.01759)
 
 ```
@@ -393,8 +387,6 @@ Please cite [1](#enriching-word-vectors-with-subword-information) if using this 
 }
 ```
 
-### FastText.zip: Compressing text classification models
-
 [3] A. Joulin, E. Grave, P. Bojanowski, M. Douze, H. Jégou, T. Mikolov, [*FastText.zip: Compressing text classification models*](https://arxiv.org/abs/1612.03651)
 
 ```
@@ -408,15 +400,11 @@ Please cite [1](#enriching-word-vectors-with-subword-information) if using this 
 
 (\* These authors contributed equally.)
 
+## Contributing
 
-## Join the fastText community
-
-* Facebook page: https://www.facebook.com/groups/1174547215919768
-* Google group: https://groups.google.com/forum/#!forum/fasttext-library
-* Contact: [egrave@fb.com](mailto:egrave@fb.com), [bojanowski@fb.com](mailto:bojanowski@fb.com), [ajoulin@fb.com](mailto:ajoulin@fb.com), [tmikolov@fb.com](mailto:tmikolov@fb.com)
-
-See the CONTRIBUTING file for information about how to help out.
+- Report problems and ideas in [issues](https://github.com/CommonGlot/fastText-turbo/issues).
+- Pull requests are welcome.
 
 ## License
 
-fastText is MIT-licensed.
+MIT, like fastText (see `LICENSE`).
