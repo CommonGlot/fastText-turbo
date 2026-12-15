@@ -4,19 +4,14 @@ A fork of [fastText](https://github.com/facebookresearch/fastText), a library fo
 and text classification. It keeps fastText's Python module (`import fasttext`), command line and model
 files, and adds faster prediction and a few training options.
 
-- **Same models:** with the new options off, training gives byte-identical models to fastText. Models
-  load in either library.
-- **Same labels, faster:** predictions give fastText's labels, with probabilities within about 1e-5 on
-  x86 and byte-identical on ARM. On one CPU core, GlotLID v3 (dimension 256) predicts about 4x faster on
-  x86 and 1.7x faster on Apple silicon; a dimension-64 model 2.6x on x86.
-- **Faster hierarchical softmax and `.ftz`:** the `-loss hs` search stays exact and visits the more
-  probable child first. A GlotLID v4 small model (dimension 16, 2,448 labels) predicts 18% faster on
-  full lines and 56% faster on 20-character lines. Quantized models: GlotLID `.ftz` 8.1k -> 9.8k lines/s.
-- **Multi-threaded prediction:** on the command line and for Python lists, output in input order.
-- **GPU prediction:** CUDA or Apple silicon, through PyTorch.
-- **Short-text training:** `-crop` trains on random spans of each line; `-normProb` on normalized lines.
-- **Training with PyTorch:** one or more GPUs, writing ordinary fastText models.
-- **Wheels** for Linux, macOS and Windows, Python 3.9-3.15, NumPy 1 and 2.
+- **Same models** as fastText, loadable in either library.
+- **Same labels, faster:** about 4x on one x86 core, 1.7x on Apple silicon.
+- **Faster hierarchical softmax and `.ftz`.**
+- **Multi-threaded prediction**, output in input order.
+- **GPU prediction** on one or more GPUs: one L40S is 7.8x 48 CPU threads.
+- **Short-text training:** `-crop`, `-normProb`.
+- **Training with PyTorch** on GPUs.
+- **Wheels** for Linux, macOS, Windows; Python 3.9-3.15.
 
 How it works and the full benchmarks:
 [Fast Inference for fastText](https://commonglot.github.io/blog/fasttext-turbo.html).

@@ -9,17 +9,14 @@ pip install fasttext-turbo
 pip install "fasttext-turbo[gpu]"   # also installs PyTorch, for GPU prediction and PyTorch training
 ```
 
-- **Same models:** with the new options off, training gives byte-identical models to fastText. Models
-  load in either library.
-- **Same labels, faster:** fastText's labels, with probabilities within about 1e-5 on x86 and
-  byte-identical on ARM. On one CPU core, GlotLID v3 predicts about 4x faster on x86 and 1.7x on Apple
-  silicon.
+- **Same models** as fastText, loadable in either library.
+- **Same labels, faster:** about 4x on one x86 core, 1.7x on Apple silicon.
 - **Faster hierarchical softmax and `.ftz`.**
-- **Multi-threaded prediction:** on the command line and for Python lists, output in input order.
-- **GPU prediction:** CUDA or Apple silicon, through PyTorch, on one or more GPUs.
-- **Short-text training:** `crop=["char:0.30:10:40"]` trains on random spans of each line; `norm_prob`
-  on normalized lines.
-- **Training with PyTorch:** one or more GPUs, writing ordinary fastText models.
+- **Multi-threaded prediction**, output in input order.
+- **GPU prediction** on one or more GPUs: one L40S is 7.8x 48 CPU threads.
+- **Short-text training:** `-crop`, `-normProb`.
+- **Training with PyTorch** on GPUs.
+- **Wheels** for Linux, macOS, Windows; Python 3.9-3.15.
 
 ```python
 import fasttext
