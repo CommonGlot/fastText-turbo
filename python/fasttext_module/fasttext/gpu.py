@@ -1,10 +1,11 @@
 # Prediction on GPUs (or any PyTorch device) for softmax models: FastText.predict(..., device=...).
 # PyTorch is needed only here.
 #
-# The CPU builds each line's features (getFeaturesBytes: words, character n-gram buckets, word n-grams,
-# exactly what predict averages) in C++ threads; each device, driven by a thread of its own, averages the
+# The CPU builds each line's features (getFeaturesList: words, character n-gram buckets, word n-grams,
+# exactly what predict averages) in C++ threads, reading the list's str objects in place; each device, driven by a thread of its own, averages the
 # input rows (an embedding bag), multiplies by the output matrix and takes the top k. Batches go to
-# whichever device is free, so faster devices take more of them.
+# whichever device is free, so faster devices take more of them. Each device's thread also turns its
+# batches into the result lists, so that work overlaps with the next batches.
 #
 # Memory: the model is copied to every device (a clear error if it does not fit). Unless batch_size is
 # given, the batch is sized from each device's free memory after the model is loaded; a batch that still
@@ -18,12 +19,16 @@
 
 import queue
 import threading
+import time
 
 import numpy as np
 
 _STOP = object()
 # 16k-32k lines per batch were fastest on Tesla T4s (GlotLID v4, 2,060 labels); 64k was 13% slower.
 MIN_BATCH, MAX_BATCH = 256, 32768
+# Threads per device (each on its own stream). Measured on 1-4 L40S, 16-48 CPU threads, GlotLID v4:
+# 2 was best with 16 threads; with 48 threads 3 was 9% faster on one device and 3% on four (2% slower on two).
+DEVICE_WORKERS = 2
 FEATURES_PER_LINE = 1024  # generous: GlotLID v4 averages ~650 rows per CommonLID line
 
 
@@ -88,7 +93,34 @@ def _devices(device):
     return list(device)
 
 
-def predict(model, lines, k, threshold, threads, device, on_unicode_error="strict", batch_size=None):
+def _producers(threads, ndev):
+    """Feature pipelines for `threads` CPU threads and `ndev` devices (see predict)."""
+    return max(1, min(threads, PRODUCERS(threads, ndev)))
+
+
+def PRODUCERS(threads, ndev):
+    # Fitted on 1-4 L40S x 4-48 threads (within 7% of the best count everywhere): below 12 threads one
+    # pipeline; else one more than the devices, at most 4, and at least 5 threads each.
+    return 1 if threads < 12 else min(ndev + 1, 4, threads // 5)
+
+
+def _device_workers(threads, ndev):
+    return 3 if threads >= 32 else DEVICE_WORKERS
+
+
+def predict(model, lines, k, threshold, threads, device, on_unicode_error="strict", batch_size=None,
+            producers=None, stats=None, device_workers=None):
+    """lines: a list of str, each one line of text (a line break inside counts as a space).
+
+    The CPU threads are split among `producers` feature pipelines (default from threads and the number
+    of devices). Each pipeline takes the next batch, builds its features with its share of the threads
+    and queues it; it never waits for another pipeline, so the CPU keeps working while one batch's
+    slowest thread finishes. Each device's thread takes the next queued batch.
+
+    device_workers: threads per device (default 2, or 3 with 32+ threads), each on a stream of its own, so that one batch's
+    copies and result lists overlap with another batch's work on the device.
+
+    stats: a dict to fill with where the time went (seconds summed per pipeline and per device worker)."""
     torch = _torch()
     oom = _oom_types(torch)
     devices = _devices(device)
@@ -104,23 +136,45 @@ def predict(model, lines, k, threshold, threads, device, on_unicode_error="stric
     kk = g.nlab if k <= 0 or k > g.nlab else k
     bs = int(batch_size) if batch_size else min(g.auto_batch)
     starts = list(range(0, n, bs))
-    work = queue.Queue(maxsize=2 * len(g.devices) + 2)
+    threads = max(1, int(threads))
+    npro = _producers(threads, len(g.devices)) if producers is None else max(1, min(threads, int(producers)))
+    share = [threads // npro + (1 if i < threads % npro else 0) for i in range(npro)]
+    nwork = len(g.devices) * max(1, int(device_workers or _device_workers(threads, len(g.devices))))
+    work = queue.Queue(maxsize=2 * nwork + npro)
     results = [None] * len(starts)
     errors = []
+    lock = threading.Lock()
+    nxt = [0]
+    done = [0]
+    clock = time.perf_counter
+    st_feat, st_put = [0.0] * npro, [0.0] * npro
+    st_wait, st_score, st_rows = ([0.0] * nwork for _ in range(3))
+    st_batches = [0] * nwork
 
-    def produce():
+    def produce(p):
         try:
-            for b, s in enumerate(starts):
-                if errors:
+            while not errors:
+                with lock:
+                    b = nxt[0]
+                    nxt[0] += 1
+                if b >= len(starts):
                     break
-                blob = "".join(lines[s:s + bs]).encode("utf-8")
-                ids, off = model.f.getFeaturesBytes(blob, threads)
+                s = starts[b]
+                t0 = clock()
+                ids, off = model.f.getFeaturesList(lines, s, s + bs, share[p])
+                t1 = clock()
                 work.put((b, ids, off))
+                st_feat[p] += t1 - t0
+                st_put[p] += clock() - t1
         except BaseException as e:  # passed on to the caller
             errors.append(e)
         finally:
-            for _ in g.devices:
-                work.put(_STOP)
+            with lock:
+                done[0] += 1
+                last = done[0] == npro
+            if last:
+                for _ in range(nwork):
+                    work.put(_STOP)
 
     def score(w, ids, off):
         """Top-k probabilities and label ids of the lines in (ids, off); halves on out of memory."""
@@ -146,49 +200,71 @@ def predict(model, lines, k, threshold, threads, device, on_unicode_error="stric
             b = score(w, ids[off[h]:off[m]], off[h:] - off[h])
             return np.concatenate([a[0], b[0]]), np.concatenate([a[1], b[1]])
 
-    def consume(w):
+    def consume(j):
+        w = j % len(g.devices)  # worker j drives device w
         dev = g.devices[w]
         stream = torch.cuda.Stream(dev) if dev.type == "cuda" else None
         try:
             with torch.inference_mode(), (torch.cuda.stream(stream) if stream else _null()):
                 while True:
+                    t0 = clock()
                     item = work.get()
+                    t1 = clock()
+                    st_wait[j] += t1 - t0
                     if item is _STOP:
                         return
                     b, ids, off = item
                     p, lab = score(w, ids, off)
-                    results[b] = (p, lab, np.diff(off))
+                    t2 = clock()
+                    results[b] = rows(p, lab, np.diff(off))
+                    st_score[j] += t2 - t1
+                    st_rows[j] += clock() - t2
+                    st_batches[j] += 1
         except BaseException as e:
             errors.append(e)
             while work.get() is not _STOP:  # let the producer finish
                 pass
 
-    workers = [threading.Thread(target=consume, args=(w,)) for w in range(len(g.devices))]
-    for t in workers:
-        t.start()
-    prod = threading.Thread(target=produce)
-    prod.start()
-    prod.join()
-    for t in workers:
-        t.join()
-    if errors:
-        raise errors[0]
-
-    # Whole batches at once: the top k come sorted, so the labels above the threshold are a prefix of
-    # each row; lines without features get no prediction, as on the CPU.
     name_arr = np.array(names, dtype=object)
-    all_labels, all_probs = [], []
-    for p, lab, counts in results:
+
+    def rows(p, lab, counts):
+        """One batch in the CPU predict's format. The top k come sorted, so the labels above the threshold
+        are a prefix of each row; lines without features get no prediction, as on the CPU."""
         probs = (p + np.float32(1e-5)).astype(np.float32)
         keep = (p >= threshold).sum(axis=1)
         keep[counts == 0] = 0
         lab_rows = name_arr[lab].tolist()
         if (keep == kk).all():
-            all_labels.extend(lab_rows)
-            all_probs.extend(probs)
-        else:
-            all_labels.extend(row[:c] for row, c in zip(lab_rows, keep))
-            all_probs.extend(row[:c] for row, c in zip(probs, keep))
+            return lab_rows, list(probs)
+        return [row[:c] for row, c in zip(lab_rows, keep)], [row[:c] for row, c in zip(probs, keep)]
+
+    workers = [threading.Thread(target=consume, args=(j,)) for j in range(nwork)]
+    for t in workers:
+        t.start()
+    t_start = clock()
+    prods = [threading.Thread(target=produce, args=(p,)) for p in range(npro)]
+    for t in prods:
+        t.start()
+    for t in prods:
+        t.join()
+    for t in workers:
+        t.join()
+    if errors:
+        raise errors[0]
+    if stats is not None:
+        stats.update(wall=clock() - t_start, producers=npro, threads=share, batch_size=bs, batches=len(starts),
+                     features=st_feat, blocked_put=st_put, device_wait=st_wait, device_score=st_score,
+                     device_rows=st_rows, device_batches=st_batches)
+        if all(d.type == "cuda" for d in g.devices):
+            stats.update(device_gb={str(d): {"allocated": torch.cuda.memory_allocated(d) / 2 ** 30,
+                                             "peak": torch.cuda.max_memory_allocated(d) / 2 ** 30,
+                                             "reserved": torch.cuda.memory_reserved(d) / 2 ** 30}
+                                    for d in g.devices})
+
+    all_labels, all_probs = [], []
+    for lab_rows, prob_rows in results:
+        all_labels.extend(lab_rows)
+        all_probs.extend(prob_rows)
     return all_labels, all_probs
 
 

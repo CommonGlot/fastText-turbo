@@ -49,6 +49,14 @@ with tempfile.TemporaryDirectory() as root:
         ids, off = again.f.getFeatures([t + "\n" for t in texts], 2)
         ids_b, off_b = again.f.getFeaturesBytes("".join(t + "\n" for t in texts).encode("utf-8"), 3)
         assert np.array_equal(ids, ids_b) and np.array_equal(off, off_b)
+        # getFeaturesList reads the str objects in place, as predict(list) reads its lines (a line
+        # break inside a line counts as a space).
+        odd = texts + ["a\nb", "\n", " ", "x\r\ny\n"]
+        ids_l, off_l = again.f.getFeaturesList(odd, 0, len(odd), 3)
+        ids_o, off_o = again.f.getFeaturesBytes("".join(t.replace("\n", " ") + "\n" for t in odd).encode("utf-8"), 2)
+        assert np.array_equal(ids_l, ids_o) and np.array_equal(off_l, off_o)
+        ids_s, off_s = again.f.getFeaturesList(odd, 2, 5, 2)
+        assert np.array_equal(ids_s, ids_l[off_l[2]:off_l[5]]) and np.array_equal(off_s, off_l[2:6] - off_l[2])
         inp = again.get_input_matrix()
         for i, t in enumerate(texts):
             mean = inp[ids[off[i]:off[i + 1]]].mean(axis=0)

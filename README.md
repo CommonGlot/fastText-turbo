@@ -194,17 +194,28 @@ labels, probs = model.predict(list_of_lines, k=1, threads=16, device="cuda")
 
 - `device` is `"cuda"`, `"cuda:1"`, a list such as `["cuda:0", "cuda:1"]`, `"mps"` (Apple silicon) or any
   PyTorch device.
-- The CPU computes each line's features with `threads` threads; each device averages the input rows and
-  applies the output layer.
+- The CPU builds each line's features with `threads` threads, in several pipelines; each device averages
+  the input rows and applies the output layer, on 2-3 threads of its own. All devices share one queue.
 - The batch size follows each device's free memory (or `batch_size=`). A batch that runs out of memory
   is split and retried.
 - Labels are the CPU's; probabilities differ in the last float digits.
 - Needs PyTorch, a list of lines, and an unquantized softmax model (`-loss softmax`, `.bin`).
-- GlotLID v4 (2,580 labels) on 1.48M CommonLID lines: 164k lines/s on 48 CPU threads, 585k on one NVIDIA
-  L40S. Apple M4 Pro: 131k on its 12 CPU threads, 235k on its GPU.
-- One GPU is usually enough: with a fast GPU the CPU's feature building is the limit, so a second or
-  fourth L40S gave no gain (593k, 558k). Slower GPUs gain from more: Tesla T4 290k, two T4s 392k (first
-  v4, 2,060 labels).
+- GlotLID v4 (2,580 labels), 1.48M CommonLID lines, lines/s (x86 server, 24 cores / 48 threads, NVIDIA L40S):
+
+  | Threads | CPU | 1 GPU | 2 GPUs | 3 GPUs | 4 GPUs |
+  |---|---|---|---|---|---|
+  | 8 | 63k | 701k | 689k | 683k | 689k |
+  | 16 | 110k | 1.06M | 1.19M | 1.21M | 1.23M |
+  | 24 | 148k | 1.12M | 1.39M | 1.39M | 1.37M |
+  | 48 | 162k | 1.26M | 1.49M | 1.59M | 1.60M |
+
+- Apple M4 Pro: 113k on its 12 CPU threads, 289k on its GPU (`mps`).
+- The CPU's feature building is the limit, so give each GPU about 12-16 physical cores. With fewer
+  threads, more GPUs do not help.
+- One process for all GPUs beat one process per GPU on 24 threads, and was within 1% on 48 (except four
+  GPUs: copies 7% faster).
+- The cheapest per line in the cloud: one L40S with 32 vCPUs. See the
+  [blog post](https://commonglot.github.io/blog/fasttext-turbo.html#gpus).
 
 ### Training on short text
 

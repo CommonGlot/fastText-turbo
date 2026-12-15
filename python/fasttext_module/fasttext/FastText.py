@@ -234,8 +234,7 @@ class _FastText:
 
         if device is not None and type(text) == list:
             from fasttext import gpu
-            return gpu.predict(self, [_one_line(entry) for entry in text], k, threshold, int(threads), device,
-                               on_unicode_error, batch_size)
+            return gpu.predict(self, text, k, threshold, int(threads), device, on_unicode_error, batch_size)
         if type(text) == list:
             text = [_one_line(entry) for entry in text]
             all_labels, all_probs = self.f.multilinePredict(

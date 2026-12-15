@@ -439,6 +439,89 @@ PYBIND11_MODULE(fasttext_pybind, m) {
             return py::make_tuple(ids, offsets);
           })
       .def(
+          "getFeaturesList",
+          // getFeaturesBytes for lines[start:stop] of a Python list of str, read in place: each line is
+          // one line of text as in predict (a line break inside it counts as a space, and the closing
+          // newline is added), so the features are those of predict(list). The UTF-8 of each str is
+          // taken with the GIL held (one C call per line); the rest runs without it.
+          [](fasttext::FastText& m, py::list lines, int64_t start, int64_t stop, int32_t threads) {
+            std::shared_ptr<const fasttext::Dictionary> d = m.getDictionary();
+            start = std::max<int64_t>(0, start);
+            stop = std::min<int64_t>(stop, static_cast<int64_t>(PyList_GET_SIZE(lines.ptr())));
+            const int64_t n = std::max<int64_t>(0, stop - start);
+            std::vector<const char*> ptr(n);
+            std::vector<Py_ssize_t> len(n);
+            for (int64_t i = 0; i < n; i++) {
+              PyObject* s = PyList_GET_ITEM(lines.ptr(), start + i);
+              if (!PyUnicode_Check(s)) {
+                throw py::type_error("predict on a device takes a list of str");
+              }
+              ptr[i] = PyUnicode_AsUTF8AndSize(s, &len[i]);
+              if (!ptr[i]) {
+                throw py::error_already_set();
+              }
+            }
+            const int32_t t = std::max<int32_t>(1, std::min<int64_t>(threads, std::max<int64_t>(n, 1)));
+            struct LineBuf : std::streambuf {
+              void set(char* b, char* e) {
+                setg(b, b, e);
+              }
+            };
+            auto parallel = [&](auto&& body) {
+              std::vector<std::thread> pool;
+              for (int32_t w = 1; w < t; w++) {
+                pool.emplace_back(body, w);
+              }
+              body(0);
+              for (auto& th : pool) {
+                th.join();
+              }
+            };
+            std::vector<std::vector<int32_t>> block(t);
+            std::vector<int64_t> count(n);
+            {
+              py::gil_scoped_release release;
+              parallel([&](int32_t w) {
+                std::vector<int32_t> words, labels;
+                std::string line;
+                LineBuf lb;
+                std::istream in(&lb);
+                for (int64_t i = n * w / t; i < n * (w + 1) / t; i++) {
+                  line.assign(ptr[i], len[i]);
+                  for (char& c : line) {
+                    if (c == '\n') {
+                      c = ' ';
+                    }
+                  }
+                  line.push_back('\n');
+                  lb.set(&line[0], &line[0] + line.size());
+                  in.clear();
+                  d->getLine(in, words, labels);
+                  count[i] = words.size();
+                  block[w].insert(block[w].end(), words.begin(), words.end());
+                }
+              });
+            }
+            py::array_t<int64_t> offsets(n + 1);
+            auto po = offsets.mutable_unchecked<1>();
+            int64_t total = 0;
+            for (int64_t i = 0; i < n; i++) {
+              po(i) = total;
+              total += count[i];
+            }
+            po(n) = total;
+            py::array_t<int32_t> ids(total);
+            int32_t* pi = ids.mutable_data();
+            const int64_t* off = offsets.data();
+            {
+              py::gil_scoped_release release;
+              parallel([&](int32_t w) {
+                std::copy(block[w].begin(), block[w].end(), pi + off[n * w / t]);
+              });
+            }
+            return py::make_tuple(ids, offsets);
+          })
+      .def(
           "getFeatures",
           // The input-matrix rows a prediction averages, for each line (each must end in a newline, as
           // for predict): words, character n-gram buckets and word n-grams, from Dictionary::getLine.
