@@ -51,8 +51,7 @@ pip install "fasttext-turbo[gpu]"   # also installs PyTorch, for GPU prediction 
 ```
 
 - Existing code works unchanged: the module is still `fasttext`, the command is still `fasttext`.
-- PyPI has 0.1.1. `-crop`, PyTorch training and the faster hierarchical softmax are in 0.1.2. Until 0.1.2
-  is on PyPI, install it from GitHub: `pip install git+https://github.com/CommonGlot/fastText-turbo.git`.
+- The latest version from GitHub: `pip install git+https://github.com/CommonGlot/fastText-turbo.git`.
 
 ## Resources
 
@@ -201,8 +200,11 @@ labels, probs = model.predict(list_of_lines, k=1, threads=16, device="cuda")
   is split and retried.
 - Labels are the CPU's; probabilities differ in the last float digits.
 - Needs PyTorch, a list of lines, and an unquantized softmax model (`-loss softmax`, `.bin`).
-- GlotLID v4 on CommonLID: 143k lines/s on 48 CPU threads, 390k with two Tesla T4s. Apple M4 Pro: 149k
-  on its 12 CPU threads, 258k on its GPU.
+- GlotLID v4 (2,580 labels) on 1.48M CommonLID lines: 164k lines/s on 48 CPU threads, 585k on one NVIDIA
+  L40S. Apple M4 Pro: 131k on its 12 CPU threads, 235k on its GPU.
+- One GPU is usually enough: with a fast GPU the CPU's feature building is the limit, so a second or
+  fourth L40S gave no gain (593k, 558k). Slower GPUs gain from more: Tesla T4 290k, two T4s 392k (first
+  v4, 2,060 labels).
 
 ### Training on short text
 
