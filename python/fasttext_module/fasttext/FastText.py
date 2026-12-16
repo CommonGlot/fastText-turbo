@@ -199,7 +199,7 @@ class _FastText:
         return np.array(b)
 
     def predict(self, text, k=1, threshold=0.0, on_unicode_error="strict", threads=1, device=None,
-                batch_size=None):
+                batch_size=None, as_arrays=False):
         """
         Given a string, get a list of labels and a list of
         corresponding probabilities. k controls the number
@@ -224,23 +224,29 @@ class _FastText:
         results are the same as with threads=1).
 
         With device="cuda" (or "cuda:1", a list such as ["cuda:0", "cuda:1"],
-        or any PyTorch device) a list is scored on that device: the CPU builds
-        the features with `threads` threads and each device computes the rest
-        (needs PyTorch, a softmax model and an unquantized model). batch_size
-        (lines per batch) is chosen from each device's free memory unless given;
-        a batch that runs out of memory is split and retried. Labels are the
-        CPU's; probabilities differ in the last float digits.
+        or any PyTorch device) a list is scored on that device (needs PyTorch,
+        a softmax model and an unquantized model). On CUDA with Triton and a
+        model without word n-grams the device does all the work; otherwise the
+        CPU builds the features with `threads` threads. batch_size (lines per
+        batch) is chosen from each device's free memory unless given. Labels
+        are the CPU's; probabilities differ in the last float digits.
+
+        as_arrays=True (for a list) returns two arrays instead of lists: the
+        label ids (int32, lines x k, indexes into get_labels(); -1 where a line
+        has no label) and the probabilities (float32, 0 there).
         """
 
         if device is not None and type(text) == list:
             from fasttext import gpu
-            return gpu.predict(self, text, k, threshold, int(threads), device, on_unicode_error, batch_size)
+            return gpu.predict(self, text, k, threshold, int(threads), device, on_unicode_error, batch_size,
+                               as_arrays=as_arrays)
         if type(text) == list:
             text = [_one_line(entry) for entry in text]
             all_labels, all_probs = self.f.multilinePredict(
                 text, k, threshold, on_unicode_error, int(threads)
             )
-
+            if as_arrays:
+                return self._as_arrays(all_labels, all_probs, k, on_unicode_error)
             return all_labels, all_probs
         else:
             text = _one_line(text)
@@ -251,6 +257,17 @@ class _FastText:
                 probs, labels = ([], ())
 
             return labels, np.asarray(probs)
+
+    def _as_arrays(self, all_labels, all_probs, k, on_unicode_error):
+        labels = self.get_labels(on_unicode_error=on_unicode_error)
+        kk = len(labels) if k <= 0 or k > len(labels) else k
+        index = {lab: i for i, lab in enumerate(labels)}
+        ids = np.full((len(all_labels), kk), -1, np.int32)
+        probs = np.zeros((len(all_labels), kk), np.float32)
+        for r, (labs, ps) in enumerate(zip(all_labels, all_probs)):
+            ids[r, :len(labs)] = [index[x] for x in labs]
+            probs[r, :len(ps)] = ps
+        return ids, probs
 
     def get_input_matrix(self):
         """

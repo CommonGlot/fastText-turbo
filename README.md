@@ -8,7 +8,7 @@ files, and adds faster prediction and a few training options.
 - **Same labels, faster:** about 4x on one x86 core, 1.7x on Apple silicon.
 - **Faster hierarchical softmax and `.ftz`.**
 - **Multi-threaded prediction**, output in input order.
-- **GPU prediction** on one or more GPUs: with 48 threads, one L40S is 7.8x the CPU alone.
+- **GPU prediction**: the whole model on the GPU, 3.2M lines/s on one L40S.
 - **Short-text training:** `-crop`, `-normProb`.
 - **Training with PyTorch** on GPUs.
 - **Wheels** for Linux, macOS, Windows; Python 3.9-3.15.
@@ -189,28 +189,26 @@ labels, probs = model.predict(list_of_lines, k=1, threads=16, device="cuda")
 
 - `device` is `"cuda"`, `"cuda:1"`, a list such as `["cuda:0", "cuda:1"]`, `"mps"` (Apple silicon) or any
   PyTorch device.
-- The CPU builds each line's features with `threads` threads, in several pipelines; each device averages
-  the input rows and applies the output layer, on 2-3 threads of its own. All devices share one queue.
-- The batch size follows each device's free memory (or `batch_size=`). A batch that runs out of memory
-  is split and retried.
-- Labels are the CPU's; probabilities differ in the last float digits.
+- On CUDA with Triton, for models without word n-grams, the GPU does all the work: features, average,
+  output layer, top label. The CPU only copies the text. Other cases: the CPU builds the features with
+  `threads` threads, and the GPU does the rest.
+- `as_arrays=True` returns label ids (int32, -1 for no label) and probabilities (float32) as arrays.
+  This is faster than lists.
+- The batch size follows each device's free memory (or `batch_size=`).
+- Top labels are the CPU's; probabilities differ in the last float digits.
 - Needs PyTorch, a list of lines, and an unquantized softmax model (`-loss softmax`, `.bin`).
-- GlotLID v4 (2,580 labels), 1.48M CommonLID lines, lines/s (x86 server, 24 cores / 48 threads, NVIDIA L40S):
+- GlotLID v4 (2,580 labels), 1.48M CommonLID lines, lines/s (x86 server, NVIDIA L40S):
 
-  | Threads | CPU | 1 GPU | 2 GPUs | 3 GPUs | 4 GPUs |
+  | | CPU, 48 threads | 1 GPU | 2 GPUs | 3 GPUs | 4 GPUs |
   |---|---|---|---|---|---|
-  | 8 | 63k | 701k | 689k | 683k | 689k |
-  | 16 | 110k | 1.06M | 1.19M | 1.21M | 1.23M |
-  | 24 | 148k | 1.12M | 1.39M | 1.39M | 1.37M |
-  | 48 | 162k | 1.26M | 1.49M | 1.59M | 1.60M |
+  | lists, 2 threads | | 1.70M | 2.46M | 2.79M | 2.84M |
+  | arrays, 2 threads | | 2.74M | 5.06M | 7.40M | 9.18M |
+  | lists, 48 threads | 162k | 1.73M | 2.62M | 2.91M | 2.96M |
+  | arrays, 48 threads | | 3.26M | 5.90M | 8.41M | 10.5M |
 
-- Apple M4 Pro: 113k on its 12 CPU threads, 289k on its GPU (`mps`).
-- The CPU's feature building is the limit, so give each GPU about 12-16 physical cores. With fewer
-  threads, more GPUs do not help.
-- One process for all GPUs beat one process per GPU on 24 threads, and was within 1% on 48 (except four
-  GPUs: copies 7% faster).
-- The cheapest per line in the cloud: one L40S with 32 vCPUs. See the
-  [blog post](https://commonglot.github.io/blog/fasttext-turbo.html#gpus).
+- One L40S on 4 vCPUs: 3.11M lines/s with arrays, 1.79M with lists.
+- Lists are limited by Python building them; use arrays with more than one GPU.
+- Apple M4 Pro: 113k on its 12 CPU threads, 289k on its GPU (`mps`, CPU features).
 
 ### Training on short text
 
