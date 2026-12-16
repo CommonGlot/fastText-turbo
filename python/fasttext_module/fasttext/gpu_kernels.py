@@ -18,7 +18,13 @@ import triton.language as tl
 
 FNV_BASIS, FNV_PRIME = 2166136261, 16777619
 _BASIS, _PRIME = tl.constexpr(FNV_BASIS), tl.constexpr(FNV_PRIME)
-LANES, WARPS = 128, 4  # bytes per step of a line's program; best on L40S (32-512 x 1-16 warps tried)
+WARPS = 4
+
+
+def lanes(dp):
+    """Bytes per step of a line's program, for padded dimension dp: the (lanes x dp) tile of rows must fit in
+    registers. Best on L40S: 128 for dim 96 (GlotLID v4), 32 for dim 256 (OpenLID); 16-128 x 1-16 warps tried."""
+    return 128 if dp <= 128 else max(16, 8192 // dp)
 
 
 def supported(model):
@@ -212,14 +218,15 @@ class DeviceFeatures:
         self.label_len = len(a.label.encode())
         self.W = W
         self.dim = W.shape[1]
+        self.dp = triton.next_power_of_2(self.dim)
 
     def hidden(self, buf, off, n, hid, nf):
         """Averaged input rows of the n lines in buf (offsets off, n + 1 values) into hid [n, dim]; nf: features per line."""
         if n:
             _lines_kernel[(n,)](buf, off, self.table, self.tmask, self.vbytes, self.voff, self.vtype, self.W, hid, nf,
                                 self.eos_wid, self.label, self.label_len, self.nwords, self.bucket, self.dim,
-                                MINN=max(self.minn, 1), MAXN=max(self.maxn, 0), BB=LANES,
-                                DP=triton.next_power_of_2(self.dim), num_warps=WARPS)
+                                MINN=max(self.minn, 1), MAXN=max(self.maxn, 0), BB=lanes(self.dp), DP=self.dp,
+                                num_warps=WARPS)
 
 
 def top1(logits, lab, p):

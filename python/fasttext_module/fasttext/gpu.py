@@ -132,6 +132,39 @@ def _device_features(model, devices, features):
     return ok
 
 
+def _probe(torch, model, g, strict):
+    """Builds the features of a few lines on each device and compares their counts with the CPU's. False (and
+    a warning) if Triton cannot compile or run the kernels here, or the counts differ: then the CPU builds the
+    features."""
+    from . import gpu_kernels
+    lines = ["a probe line, \u00fcn\u00efc\u00f6de \u65e5\u672c \U0001f642", "__label__x y </s> z", "", "x"]
+    try:
+        if getattr(g, "feats", None) is None:
+            g.feats = [gpu_kernels.DeviceFeatures(model, d, bag.weight) for d, bag in zip(g.devices, g.bags)]
+        buf, off = model.f.getBytesList(lines, 0, len(lines), 1)
+        want = np.diff(model.f.getFeaturesList(lines, 0, len(lines), 1)[1])
+        n = len(lines)
+        for d, F, out in zip(g.devices, g.feats, g.outs):
+            with torch.cuda.device(d):
+                hid = torch.empty((n, g.dim), dtype=torch.float32, device=d)
+                nf = torch.empty(n, dtype=torch.int32, device=d)
+                F.hidden(torch.from_numpy(buf).to(d), torch.from_numpy(off).to(d), n, hid, nf)
+                lab = torch.empty((n, 1), dtype=torch.int32, device=d)
+                p = torch.empty((n, 1), dtype=torch.float32, device=d)
+                gpu_kernels.top1(hid @ out.T, lab, p)
+                if not np.array_equal(nf.cpu().numpy(), want):
+                    raise RuntimeError("features per line differ from the CPU's")
+        return True
+    except Exception as e:
+        if strict:
+            raise
+        import warnings
+        warnings.warn("fasttext: features on the device failed (%s: %s); the CPU builds them instead"
+                      % (type(e).__name__, str(e)[:200]), RuntimeWarning, stacklevel=3)
+        g.feats = None
+        return False
+
+
 def predict(model, lines, k, threshold, threads, device, on_unicode_error="strict", batch_size=None,
             producers=None, stats=None, device_workers=None, features=None, as_arrays=False):
     """lines: a list of str, each one line of text (a line break inside counts as a space).
@@ -158,6 +191,9 @@ def predict(model, lines, k, threshold, threads, device, on_unicode_error="stric
                 torch.cuda.empty_cache()
         g = model._device_model = _DeviceModel(model, devices)
     on_dev = _device_features(model, g.devices, features)
+    if on_dev and getattr(g, "dev_ok", None) is None:
+        g.dev_ok = _probe(torch, model, g, strict=features == "device")
+    on_dev = on_dev and g.dev_ok
     names = model.get_labels(on_unicode_error=on_unicode_error)  # decoded as the CPU predict does
     kk = g.nlab if k <= 0 or k > g.nlab else k
     bs = int(batch_size) if batch_size else min(g.auto_batch)

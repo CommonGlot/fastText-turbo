@@ -191,7 +191,8 @@ labels, probs = model.predict(list_of_lines, k=1, threads=16, device="cuda")
   PyTorch device.
 - On CUDA with Triton, for models without word n-grams, the GPU does all the work: features, average,
   output layer, top label. The CPU only copies the text. Other cases: the CPU builds the features with
-  `threads` threads, and the GPU does the rest.
+  `threads` threads, and the GPU does the rest. If the GPU kernels cannot run (e.g. no C compiler for
+  Triton), a warning, then the CPU builds the features.
 - `as_arrays=True` returns label ids (int32, -1 for no label) and probabilities (float32) as arrays.
   This is faster than lists.
 - The batch size follows each device's free memory (or `batch_size=`).
