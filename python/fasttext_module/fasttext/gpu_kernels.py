@@ -233,3 +233,53 @@ def top1(logits, lab, p):
     n, nl = logits.shape
     if n:
         _top1_kernel[(triton.cdiv(n, 8),)](logits, lab, p, n, nl, BM=8, BN=512, num_warps=4)
+
+
+try:
+    from triton.language.extra import libdevice as _ld
+
+    _exp, _log = _ld.exp, _ld.log  # full float accuracy (tl.exp and tl.log are approximations)
+except Exception:  # older Triton
+    _exp, _log = tl.exp, tl.log
+
+
+@triton.jit
+def _hs_terms_kernel(X, T, n, m, BLOCK: tl.constexpr):
+    # for each internal node's logit x: log(1 - f + 1e-5) and log(f + 1e-5), f = sigmoid(x); row stride 2m + 1,
+    # its last value 0 (the padding of shorter paths)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ok = i < n * m
+    r = i // m
+    c = i % m
+    x = tl.load(X + i, mask=ok, other=0.0)
+    f = 1.0 / (1.0 + _exp(-x))
+    base = r.to(tl.int64) * (2 * m + 1) + 2 * c
+    tl.store(T + base, _log((1.0 - f) + 1e-5), mask=ok)
+    tl.store(T + base + 1, _log(f + 1e-5), mask=ok)
+    tl.store(T + r.to(tl.int64) * (2 * m + 1) + 2 * m, 0.0, mask=ok & (c == 0))
+
+
+@triton.jit
+def _hs_leaves_kernel(T, IDX, S, n, osz, m, D, BM: tl.constexpr, BN: tl.constexpr):
+    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+    leaves = tl.program_id(1) * BN + tl.arange(0, BN)
+    rm = rows < n
+    lm = leaves < osz
+    s = tl.zeros((BM, BN), tl.float32)
+    for j in range(0, D):  # root first, as the CPU adds them
+        ix = tl.load(IDX + leaves * D + j, mask=lm, other=2 * m)
+        s += tl.load(T + rows[:, None].to(tl.int64) * (2 * m + 1) + ix[None, :], mask=rm[:, None] & lm[None, :], other=0.0)
+    tl.store(S + rows[:, None].to(tl.int64) * osz + leaves[None, :], s, mask=rm[:, None] & lm[None, :])
+
+
+def hs_scores(x, idx):
+    """Leaf log-probabilities [n, osz] from the internal nodes' logits x [n, osz - 1] and the paths idx
+    [osz, depth] (node * 2 + code, root first, padded with 2 * (osz - 1))."""
+    n, m = x.shape
+    osz, D = idx.shape
+    T = torch.empty((n, 2 * m + 1), dtype=torch.float32, device=x.device)
+    S = torch.empty((n, osz), dtype=torch.float32, device=x.device)
+    if n:
+        _hs_terms_kernel[(triton.cdiv(n * m, 1024),)](x, T, n, m, BLOCK=1024, num_warps=4)
+        _hs_leaves_kernel[(triton.cdiv(n, 16), triton.cdiv(osz, 64))](T, idx, S, n, osz, m, D, BM=16, BN=64, num_warps=4)
+    return S

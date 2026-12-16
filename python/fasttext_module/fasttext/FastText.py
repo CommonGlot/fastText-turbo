@@ -224,8 +224,8 @@ class _FastText:
         results are the same as with threads=1).
 
         With device="cuda" (or "cuda:1", a list such as ["cuda:0", "cuda:1"],
-        or any PyTorch device) a list is scored on that device (needs PyTorch,
-        a softmax model and an unquantized model). On CUDA with Triton and a
+        or any PyTorch device) a list is scored on that device (needs PyTorch
+        and an unquantized softmax, hs or ova model). On CUDA with Triton and a
         model without word n-grams the device does all the work; otherwise the
         CPU builds the features with `threads` threads. batch_size (lines per
         batch) is chosen from each device's free memory unless given. Labels

@@ -197,7 +197,8 @@ labels, probs = model.predict(list_of_lines, k=1, threads=16, device="cuda")
   This is faster than lists.
 - The batch size follows each device's free memory (or `batch_size=`).
 - Top labels are the CPU's; probabilities differ in the last float digits.
-- Needs PyTorch, a list of lines, and an unquantized softmax model (`-loss softmax`, `.bin`).
+- Needs PyTorch, a list of lines, and an unquantized model (`.bin`) with `-loss softmax`, `hs` or `ova`.
+- `hs` and `ova` on Apple's GPU (`mps`) are slower than the CPU: use the CPU there.
 - GlotLID v4 (2,580 labels), 1.48M CommonLID lines, lines/s (x86 server, NVIDIA L40S):
 
   | | CPU, 48 threads | 1 GPU | 2 GPUs | 3 GPUs | 4 GPUs |
@@ -208,6 +209,8 @@ labels, probs = model.predict(list_of_lines, k=1, threads=16, device="cuda")
   | arrays, 48 threads | | 3.26M | 5.90M | 8.41M | 10.5M |
 
 - One L40S on 4 vCPUs: 3.11M lines/s with arrays, 1.79M with lists.
+- Other models, one L40S, arrays (CPU with 48 threads): GlotLID v3 2.05M (104k), OpenLID-v2 2.24M (135k),
+  NLLB-218 2.23M (136k), GlotLID v4 small 3.72M (375k), FT176 7.46M (400k).
 - Lists are limited by Python building them; use arrays with more than one GPU.
 - Apple M4 Pro: 130k on its 12 CPU threads, 294k on its GPU (`mps`, CPU features).
 

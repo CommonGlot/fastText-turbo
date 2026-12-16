@@ -107,6 +107,15 @@ with tempfile.TemporaryDirectory() as root:
             l, p = hs.predict(t, k=k)
             assert list(l) == list(full_l[:k]), (t, l, full_l[:k])
             assert np.allclose(p, full_p[:k]), (p, full_p[:k])
+    if gpu:  # hs and ova on the device: the CPU's top label
+        ova = fasttext.train_supervised(input=hs_train, loss="ova", dim=8, epoch=3, thread=1, verbose=0)
+        texts = [" ".join(rng.choice(words, 4)) for i in range(2000)]
+        for mdl in (hs, ova):
+            labels_c, probs_c = mdl.predict(texts, k=1, threads=2)
+            labels_g, probs_g = mdl.predict(texts, k=1, threads=2, device=gpu)
+            same = np.mean([list(a) == list(b) for a, b in zip(labels_g, labels_c)])
+            assert same > 0.995, (mdl.f.getArgs().loss.name, same)  # ova: equal table probabilities may swap
+            assert max(np.abs(a - b).max() for a, b in zip(probs_g, probs_c) if len(a) and len(b)) < 1e-2
     try:
         fasttext.train_supervised(input=train, crop_prob=1.5, verbose=0)
     except ValueError:
