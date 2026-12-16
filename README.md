@@ -208,7 +208,7 @@ labels, probs = model.predict(list_of_lines, k=1, threads=16, device="cuda")
 
 - One L40S on 4 vCPUs: 3.11M lines/s with arrays, 1.79M with lists.
 - Lists are limited by Python building them; use arrays with more than one GPU.
-- Apple M4 Pro: 113k on its 12 CPU threads, 289k on its GPU (`mps`, CPU features).
+- Apple M4 Pro: 130k on its 12 CPU threads, 294k on its GPU (`mps`, CPU features).
 
 ### Training on short text
 
