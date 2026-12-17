@@ -119,6 +119,7 @@ PYBIND11_MODULE(fasttext_pybind, m) {
       .def_readwrite("cropMax", &fasttext::Args::cropMax)
       .def_readwrite("cropUnit", &fasttext::Args::cropUnit)
       .def_readwrite("normProb", &fasttext::Args::normProb)
+      .def_readwrite("dictThreads", &fasttext::Args::dictThreads)
       .def("addCrop", &fasttext::Args::addCrop)
 
       .def_readwrite("qout", &fasttext::Args::qout)

@@ -14,8 +14,11 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <exception>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
+#include <thread>
 
 #include "textnorm.h"
 
@@ -269,6 +272,322 @@ void Dictionary::readFromFile(std::istream& in) {
       threshold(minThreshold, minThreshold);
     }
   }
+  threshold(args_->minCount, args_->minCountLabel);
+  initTableDiscard();
+  initNgrams();
+  if (args_->verbose > 0) {
+    std::cerr << "\rRead " << ntokens_ / 1000000 << "M words" << std::endl;
+    std::cerr << "Number of words:  " << nwords_ << std::endl;
+    std::cerr << "Number of labels: " << nlabels_ << std::endl;
+  }
+  if (size_ == 0) {
+    throw std::invalid_argument(
+        "Empty vocabulary. Try a smaller -minCount value.");
+  }
+}
+
+namespace {
+
+bool isSpace(uint8_t c) {
+  return c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\v' ||
+      c == '\f' || c == '\0';
+}
+
+// Counts of the tokens of one part of the file: an open-addressing table on
+// the token's FNV hash. Each entry keeps the byte offset of the token's first
+// occurrence, so the merged entries can be put in the order readFromFile adds
+// them.
+struct TokenCounts {
+  struct Item {
+    std::string word;
+    int64_t count;
+    int64_t first;
+    uint32_t h;
+    bool label;
+  };
+  std::vector<Item> items;
+  std::vector<int32_t> slots;
+  uint64_t mask = 0;
+  int64_t tokens = 0;
+  int64_t pruneAt;
+  int64_t minThreshold = 1;
+  // the most occurrences one word can have lost to the prunes so far
+  int64_t lost = 0;
+
+  explicit TokenCounts(int64_t pruneAt) : pruneAt(pruneAt) {
+    rehash(1 << 16);
+  }
+
+  void rehash(size_t n) {
+    slots.assign(n, -1);
+    mask = n - 1;
+    for (int32_t i = 0; i < static_cast<int32_t>(items.size()); i++) {
+      uint64_t s = items[i].h & mask;
+      while (slots[s] >= 0) {
+        s = (s + 1) & mask;
+      }
+      slots[s] = i;
+    }
+  }
+
+  void add(std::string_view w, uint32_t h, int64_t offset, bool label) {
+    tokens++;
+    uint64_t s = h & mask;
+    while (slots[s] >= 0) {
+      Item& it = items[slots[s]];
+      if (it.h == h && it.word == w) {
+        it.count++;
+        return;
+      }
+      s = (s + 1) & mask;
+    }
+    slots[s] = static_cast<int32_t>(items.size());
+    items.push_back(Item{std::string(w), 1, offset, h, label});
+    if (static_cast<int64_t>(items.size()) > pruneAt) {
+      // as readFromFile when the vocabulary gets too large: drop the rare
+      // words (labels are kept), with a threshold that grows each time
+      minThreshold++;
+      const int64_t t = minThreshold;
+      lost += t - 1;
+      items.erase(
+          std::remove_if(
+              items.begin(),
+              items.end(),
+              [t](const Item& e) { return !e.label && e.count < t; }),
+          items.end());
+      rehash(slots.size());
+    } else if (items.size() * 2 > slots.size()) {
+      rehash(slots.size() * 2);
+    }
+  }
+};
+
+} // namespace
+
+// Each of `threads` threads counts the tokens of one part of the file (cut
+// after a newline, so no token spans two parts), as readWord splits them;
+// the counts are then merged by hash partition. A part with more distinct
+// tokens than its share of 0.75 * MAX_VOCAB_SIZE drops its rare words as
+// readFromFile does; then a second pass counts again every word that can
+// still reach minCount. So every label and every word of the dictionary has
+// its exact count (readFromFile's own pruning can lower them), and the entries
+// are added in the order of their first occurrence in the file: without
+// pruning the dictionary equals readFromFile's, up to the order of entries
+// with equal counts, which std::sort leaves open.
+void Dictionary::readFromFile(const std::string& path, int32_t threads) {
+  std::ifstream probe(path, std::ifstream::binary | std::ifstream::ate);
+  if (!probe.is_open()) {
+    throw std::invalid_argument(path + " cannot be opened for training!");
+  }
+  const int64_t size = static_cast<int64_t>(probe.tellg());
+  probe.close();
+  threads = std::max<int32_t>(1, threads);
+  // part boundaries: just after the first newline at or after i * size / threads
+  std::vector<int64_t> cuts(threads + 1, size);
+  cuts[0] = 0;
+  {
+    std::ifstream in(path, std::ifstream::binary);
+    for (int32_t i = 1; i < threads; i++) {
+      int64_t p = std::max(cuts[i - 1], size * i / threads);
+      in.clear();
+      in.seekg(p);
+      int c;
+      while (p < size && (c = in.get()) != EOF) {
+        p++;
+        if (c == '\n') {
+          break;
+        }
+      }
+      cuts[i] = p;
+    }
+  }
+  const int64_t pruneAt =
+      std::max<int64_t>(1 << 20, int64_t(0.75 * MAX_VOCAB_SIZE) / threads * 4);
+  std::vector<TokenCounts> parts;
+  parts.reserve(threads);
+  for (int32_t i = 0; i < threads; i++) {
+    parts.emplace_back(pruneAt);
+  }
+  std::vector<std::exception_ptr> errors(threads);
+  const uint32_t eosHash = hash(EOS);
+  const std::string& prefix = args_->label;
+  auto isLabel = [&prefix](std::string_view w) {
+    return w.size() >= prefix.size() && w.compare(0, prefix.size(), prefix) == 0;
+  };
+  // runs fn(i) on every part at once; rethrows the first error
+  auto parallel = [&](auto fn) {
+    std::vector<std::thread> pool;
+    for (int32_t i = 0; i < threads; i++) {
+      pool.emplace_back([&, i]() {
+        try {
+          fn(i);
+        } catch (...) {
+          errors[i] = std::current_exception();
+        }
+      });
+    }
+    for (auto& t : pool) {
+      t.join();
+    }
+    for (auto& e : errors) {
+      if (e) {
+        std::rethrow_exception(e);
+      }
+    }
+  };
+  // calls tok(word, hash, offset of its first byte) for every token of part i, in order
+  auto scan = [&](int32_t i, auto tok) {
+    std::ifstream in(path, std::ifstream::binary);
+    in.seekg(cuts[i]);
+    const int64_t block = 1 << 24;
+    std::vector<char> buf(block);
+    std::string word;
+    int64_t wordStart = 0;
+    int64_t pos = cuts[i];
+    while (pos < cuts[i + 1]) {
+      const int64_t n = std::min(block, cuts[i + 1] - pos);
+      in.read(buf.data(), n);
+      if (in.gcount() != n) {
+        throw std::runtime_error(path + ": short read while counting tokens");
+      }
+      for (int64_t k = 0; k < n; k++) {
+        const uint8_t c = static_cast<uint8_t>(buf[k]);
+        if (isSpace(c)) {
+          if (!word.empty()) {
+            tok(word, hash(word), wordStart);
+            word.clear();
+          }
+          if (c == '\n') {
+            tok(EOS, eosHash, pos + k);
+          }
+        } else {
+          if (word.empty()) {
+            wordStart = pos + k;
+          }
+          word.push_back(static_cast<char>(c));
+        }
+      }
+      pos += n;
+    }
+    if (!word.empty()) { // the file's last token, without a newline
+      tok(word, hash(word), wordStart);
+    }
+  };
+  parallel([&](int32_t i) {
+    TokenCounts& tc = parts[i];
+    scan(i, [&](std::string_view w, uint32_t h, int64_t off) { tc.add(w, h, off, isLabel(w)); });
+  });
+  int64_t total = 0, lost = 0;
+  for (auto& tc : parts) {
+    total += tc.tokens;
+    lost += tc.lost;
+  }
+  // merge: partition p sums the counts of the tokens with h % threads == p and
+  // keeps what the final threshold can keep: labels (never pruned, so exact)
+  // and the words that, with the occurrences the prunes may have dropped,
+  // can reach minCount
+  std::vector<std::vector<TokenCounts::Item>> merged(threads);
+  parallel([&](int32_t p) {
+    TokenCounts m(std::numeric_limits<int64_t>::max());
+    for (auto& tc : parts) {
+      for (auto& it : tc.items) {
+        if (static_cast<int32_t>(it.h % threads) != p) {
+          continue;
+        }
+        uint64_t s = it.h & m.mask;
+        bool found = false;
+        while (m.slots[s] >= 0) {
+          auto& e = m.items[m.slots[s]];
+          if (e.h == it.h && e.word == it.word) {
+            e.count += it.count;
+            e.first = std::min(e.first, it.first);
+            found = true;
+            break;
+          }
+          s = (s + 1) & m.mask;
+        }
+        if (!found) {
+          m.slots[s] = static_cast<int32_t>(m.items.size());
+          m.items.push_back(it);
+          if (m.items.size() * 2 > m.slots.size()) {
+            m.rehash(m.slots.size() * 2);
+          }
+        }
+      }
+    }
+    for (auto& e : m.items) {
+      if (e.count + (e.label ? 0 : lost) >= (e.label ? args_->minCountLabel : args_->minCount)) {
+        merged[p].push_back(std::move(e));
+      }
+    }
+  });
+  parts.clear();
+  std::vector<TokenCounts::Item> all;
+  for (auto& m : merged) {
+    std::move(m.begin(), m.end(), std::back_inserter(all));
+  }
+  merged.clear();
+  if (lost > 0) {
+    // some part dropped words: count the remaining words again, exactly
+    // (a word dropped from every part has at most `lost` occurrences)
+    TokenCounts cand(std::numeric_limits<int64_t>::max());
+    std::vector<int32_t> which;
+    for (int32_t j = 0; j < static_cast<int32_t>(all.size()); j++) {
+      if (!all[j].label) {
+        cand.add(all[j].word, all[j].h, 0, false);
+        which.push_back(j);
+      }
+    }
+    const size_t nc = cand.items.size();
+    std::vector<std::vector<int64_t>> cnt(threads), first(threads);
+    parallel([&](int32_t i) {
+      cnt[i].assign(nc, 0);
+      first[i].assign(nc, std::numeric_limits<int64_t>::max());
+      scan(i, [&](std::string_view w, uint32_t h, int64_t off) {
+        uint64_t sl = h & cand.mask;
+        while (cand.slots[sl] >= 0) {
+          const int32_t j = cand.slots[sl];
+          const auto& e = cand.items[j];
+          if (e.h == h && e.word == w) {
+            if (cnt[i][j]++ == 0) {
+              first[i][j] = off;
+            }
+            return;
+          }
+          sl = (sl + 1) & cand.mask;
+        }
+      });
+    });
+    for (size_t j = 0; j < nc; j++) {
+      auto& it = all[which[j]];
+      it.count = 0;
+      it.first = std::numeric_limits<int64_t>::max();
+      for (int32_t i = 0; i < threads; i++) {
+        it.count += cnt[i][j];
+        it.first = std::min(it.first, first[i][j]);
+      }
+    }
+    all.erase(
+        std::remove_if(
+            all.begin(),
+            all.end(),
+            [&](const TokenCounts::Item& e) { return !e.label && e.count < args_->minCount; }),
+        all.end());
+  }
+  std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) {
+    return a.first < b.first;
+  });
+  words_.clear();
+  words_.reserve(all.size());
+  for (auto& it : all) {
+    entry e;
+    e.type = it.label ? entry_type::label : entry_type::word;
+    e.word = std::move(it.word);
+    e.count = it.count;
+    words_.push_back(std::move(e));
+  }
+  size_ = words_.size();
+  ntokens_ = total;
   threshold(args_->minCount, args_->minCountLabel);
   initTableDiscard();
   initNgrams();

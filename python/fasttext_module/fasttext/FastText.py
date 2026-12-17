@@ -516,6 +516,7 @@ def read_args(arg_list, arg_dict, arg_names, default_values):
         "crop_max": "cropMax",
         "crop_unit": "cropUnit",
         "norm_prob": "normProb",
+        "dict_threads": "dictThreads",
     }
 
     ret = {}
@@ -551,6 +552,7 @@ supervised_default.update(
         "cropMax": 0,
         "cropUnit": "char",
         "normProb": 0.0,
+        "dictThreads": 0,
         "crop": None,
     }
 )
@@ -586,6 +588,7 @@ supervised_arg_names = [
     "cropMax",
     "cropUnit",
     "normProb",
+    "dictThreads",
     "crop",
 ]
 

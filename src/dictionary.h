@@ -93,6 +93,9 @@ class Dictionary {
   void add(const std::string&);
   bool readWord(std::istream&, std::string&) const;
   void readFromFile(std::istream&);
+  // readFromFile with several threads, each counting the tokens of one part of
+  // the file (see dictionary.cc).
+  void readFromFile(const std::string& path, int32_t threads);
   std::string getLabel(int32_t) const;
   void save(std::ostream&) const;
   void load(std::istream&);

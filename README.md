@@ -10,6 +10,7 @@ files, and adds faster prediction and a few training options.
 - **Multi-threaded prediction**, output in input order.
 - **GPU prediction**: the whole model on the GPU, 3.2M lines/s on one L40S.
 - **Short-text training:** `-crop`, `-normProb`.
+- **Multi-threaded dictionary:** the words of the input are counted with `-thread` threads.
 - **Training with PyTorch** on GPUs.
 - **Wheels** for Linux, macOS, Windows; Python 3.9-3.15.
 
@@ -268,6 +269,7 @@ model.save_model("model.bin")
   `merge="touched"` keeps the whole update of a rare label trained on one device; `merge="mean"` divides it
   by the number of devices.
 - `dictionary="dict.bin"` caches the dictionary for the next run on the same input.
+- `workers` defaults to `thread` (at least 3 per device). On CUDA the copies are merged with NCCL collectives.
 - Accuracy is close to the C++ trainer's: on a 10-label test with 600k lines, P@1 0.813 with softmax (C++
   0.812), 0.755 with hs (0.742), 0.813 with ova (0.804).
 - The C++ trainer (`train_supervised`, `fasttext supervised`) is unchanged and stays the fastest on CPU.
@@ -345,6 +347,8 @@ The following arguments for training are optional:
   -normProb           probability of training on the CommonLID-style
                       normalized line (lowercased, without punctuation
                       and digits) [0]
+  -dictThreads        threads counting the words of the input; 0: -thread,
+                      1: one reader as in fastText [0]
 
 The following arguments are for autotune:
   -autotune-validation            validation file to be used for evaluation

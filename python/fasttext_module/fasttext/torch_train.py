@@ -176,6 +176,42 @@ def _average(torch, replicas):
                 get(r).copy_(acc.to(r.dev))
 
 
+def _merge_touched_comm(torch, replicas):
+    """merge="touched" on CUDA devices with collectives (torch.cuda.comm, NCCL): every device takes its change
+    since the last merge and marks the rows it changed; the changes and marks are summed onto the first device in
+    one reduce, the new rows are start + sum / marks there and are broadcast to every copy. The same update as
+    _merge_touched, which moves every block through the first device in turn; sums run in another order, so the
+    last float digits can differ."""
+    import torch.cuda.comm as comm
+
+    with torch.no_grad():
+        r0 = replicas[0]
+        devs = [r.dev.index for r in replicas]
+        deltas = [r.emb.weight.detach() - r.start_emb for r in replicas]
+        marks = [d.ne(0).any(1).to(torch.float32) for d in deltas]
+        acc = comm.reduce_add(deltas, destination=devs[0])
+        del deltas
+        cnt = comm.reduce_add(marks, destination=devs[0])
+        del marks
+        r0.start_emb.add_(acc.div_(cnt.clamp_(min=1).unsqueeze(1)))
+        del acc, cnt
+        comm.broadcast(r0.start_emb, out=[r.start_emb for r in replicas])
+        for r in replicas:
+            r.emb.weight.data.copy_(r.start_emb)
+        # labels: as in _merge_touched (a small matrix)
+        dev0 = r0.dev
+        pos = torch.stack([r.pos.to(dev0) for r in replicas])  # [replicas, labels]
+        tot = pos.sum(0)
+        w = torch.where(tot > 0, pos / tot.clamp(min=1), torch.full_like(pos, 1.0 / len(replicas)))
+        new_W = r0.start_W.clone()
+        for i, r in enumerate(replicas):
+            new_W += w[i].unsqueeze(1) * (r.W.detach() - r.start_W).to(dev0)
+        for r in replicas:
+            r.W.copy_(new_W.to(r.dev))
+            r.start_W.copy_(r.W)
+            r.pos.zero_()
+
+
 def _merge_touched(torch, replicas, block=262144):
     """merge="touched": from the weights at the last merge, add for every input row the mean change of the replicas
     that changed it, and for every label row the replicas' changes weighted by the lines of that label each saw
@@ -234,8 +270,8 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
       dictionary: a file to cache the dictionary in: read when it was built from the same input file with the same
         dictionary settings, otherwise built (single-threaded, minutes on large corpora) and written there.
       merge: with several devices, "touched" (default) or "mean" (see the module notes).
-      workers defaults to 3 C++ feed threads per device (one thread makes ~70k examples/s with crops; a T4 trains
-        ~120-150k/s).
+      workers defaults to `thread`, at least 3 C++ feed threads per device (one thread makes ~180k GlotLID lines/s
+        with crops; an L40S trains ~580k/s, four in one process ~2M/s).
     """
     torch = _torch()
     args, manually_set = _ft.read_args(kargs, kwargs, _ft.supervised_arg_names, _ft.supervised_default)
@@ -272,9 +308,14 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
     tree = ft.f.hierarchicalSoftmaxTree() if loss == "hs" else None
     track = len(devs) > 1 and merge == "touched"
     replicas = [_Replica(torch, d, inp, out, loss, tree, optimizer, track) for d in devs]
-    merge_fn = _merge_touched if track else _average
+    if not track:
+        merge_fn = _average
+    elif all(d.type == "cuda" for d in devs) and len({d.index for d in devs}) == len(devs):
+        merge_fn = _merge_touched_comm
+    else:
+        merge_fn = _merge_touched
 
-    n_workers = max(1, int(workers or 3 * len(devs)))
+    n_workers = max(1, int(workers or max(3 * len(devs), a.thread)))
     q = queue.Queue(maxsize=4 * n_workers + 2 * len(devs))
     stop = threading.Event()
 

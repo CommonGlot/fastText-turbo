@@ -840,6 +840,10 @@ std::string dictionaryKey(const Args& a) {
     << " minCount=" << a.minCount << " minCountLabel=" << a.minCountLabel << " wordNgrams=" << a.wordNgrams
     << " bucket=" << a.bucket << " minn=" << a.minn << " maxn=" << a.maxn << " t=" << a.t
     << " label=" << a.label;
+  // the parallel count (-dictThreads) can differ from one reader's when the vocabulary gets pruned
+  if (a.dictThreads != 1 && (a.dictThreads > 1 || a.thread > 1)) {
+    k << " count=parallel";
+  }
   return k.str();
 }
 
@@ -897,7 +901,12 @@ void FastText::prepareTraining(const Args& args, const std::string& dictionaryCa
     }
   }
   if (!cached) {
-    dict_->readFromFile(ifs);
+    const int32_t dt = args_->dictThreads > 0 ? args_->dictThreads : args_->thread;
+    if (dt > 1) {
+      dict_->readFromFile(args_->input, dt);
+    } else {
+      dict_->readFromFile(ifs);
+    }
     if (!dictionaryCache.empty()) {
       std::ofstream cout(dictionaryCache, std::ofstream::binary);
       if (!cout.is_open()) {

@@ -76,6 +76,9 @@ class Args {
   int cropMax;
   std::string cropUnit;
   double normProb;
+  // threads counting the tokens of the training file (0: -thread; 1: one
+  // reader, as fastText)
+  int dictThreads;
 
   bool qout;
   bool retrain;

@@ -45,6 +45,7 @@ Args::Args() {
   cropMax = 0;
   cropUnit = "char";
   normProb = 0.0;
+  dictThreads = 0;
 
   qout = false;
   retrain = false;
@@ -220,6 +221,8 @@ void Args::parseArgs(const std::vector<std::string>& args) {
         addCrop(args.at(ai + 1));
       } else if (args[ai] == "-normProb") {
         normProb = std::stod(args.at(ai + 1));
+      } else if (args[ai] == "-dictThreads") {
+        dictThreads = std::stoi(args.at(ai + 1));
       } else if (args[ai] == "-qnorm") {
         qnorm = true;
         ai--;
@@ -331,7 +334,9 @@ void Args::printTrainingHelp() {
          "most one kind []\n"
       << "  -normProb           probability of training on the CommonLID-style\n"
          "                      normalized line (lowercased, without punctuation\n"
-         "                      and digits) [" << normProb << "]\n";
+         "                      and digits) [" << normProb << "]\n"
+      << "  -dictThreads        threads counting the words of the input; 0: -thread,\n"
+         "                      1: one reader as in fastText [" << dictThreads << "]\n";
 }
 
 void Args::printAutotuneHelp() {
