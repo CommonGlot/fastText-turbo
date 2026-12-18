@@ -189,6 +189,10 @@ class FastText {
   int getDimension() const;
 
   bool isQuant() const;
+  // Rows of the input (output = false) or output matrix as floats, rebuilt from the codes if the model is
+  // quantized (each row as addRowToVector gives it); dst holds size(0) x size(1) values.
+  void copyRows(bool output, real* dst) const;
+  int64_t rows(bool output) const;
 
   class AbortError : public std::runtime_error {
    public:

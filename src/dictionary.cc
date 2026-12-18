@@ -933,6 +933,20 @@ int32_t Dictionary::getStringNoNewline(
   return ntokens;
 }
 
+std::vector<int32_t> Dictionary::pruneMap() const {
+  std::vector<int32_t> m;
+  if (pruneidx_size_ < 0) {
+    return m;
+  }
+  m.assign(args_->bucket, -1);
+  for (const auto& kv : pruneidx_) {
+    if (kv.first >= 0 && kv.first < args_->bucket) {
+      m[kv.first] = kv.second;
+    }
+  }
+  return m;
+}
+
 void Dictionary::pushHash(std::vector<int32_t>& hashes, int32_t id) const {
   if (pruneidx_size_ == 0 || id < 0) {
     return;

@@ -114,6 +114,9 @@ class Dictionary {
     return pruneidx_size_ >= 0;
   }
   void dump(std::ostream&) const;
+  // Row offset (from nwords) of each of the bucket n-gram ids after pruning, -1 if pruned away; empty if the
+  // dictionary is not pruned (every id is its own row).
+  std::vector<int32_t> pruneMap() const;
   void init();
 };
 

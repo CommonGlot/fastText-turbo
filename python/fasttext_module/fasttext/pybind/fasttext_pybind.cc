@@ -16,6 +16,7 @@
 #include <pybind11/stl.h>
 #include <real.h>
 #include <vector.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iterator>
@@ -164,6 +165,81 @@ PYBIND11_MODULE(fasttext_pybind, m) {
           "recallAtPrecisionLabel",
           fasttext::metric_name::recallAtPrecisionLabel)
       .export_values();
+
+  m.def(
+      "segmentLines",
+      [](py::buffer buf, py::buffer off, int64_t seg, int64_t longer) -> py::object {
+        // GPU table of the long lines (gpu_kernels.segments): lines longer than `longer` bytes are cut after a
+        // whitespace byte about every seg bytes; rows (line, start, end, partial slot, or -1 for a whole line: one
+        // with a literal </s>, or with no whitespace to cut at), combine rows (line, first slot, slots), number of
+        // slots. None if no line is longer than `longer`.
+        // py::buffer, not py::array_t: array_t copied the batch's text (0.4 ms for 10 MB) on every call
+        py::buffer_info bi = buf.request(), oi = off.request();
+        if (bi.itemsize != 1 || oi.itemsize != 8 || bi.ndim != 1 || oi.ndim != 1 ||
+            bi.strides[0] != 1 || oi.strides[0] != 8) {
+          throw std::invalid_argument("segmentLines: contiguous uint8 text and int64 offsets");
+        }
+        const uint8_t* b = static_cast<const uint8_t*>(bi.ptr);
+        const int64_t* o = static_cast<const int64_t*>(oi.ptr);
+        const int64_t n = oi.shape[0] - 1;
+        // the common case (no long line) with the GIL held: releasing it for a few microseconds lets another
+        // driver thread take it, and getting it back can take a switch interval
+        bool any = false;
+        for (int64_t i = 0; i < n && !any; i++) {
+          any = o[i + 1] - o[i] > longer;
+        }
+        if (!any) {
+          return py::none();
+        }
+        std::vector<int64_t> rows, comb;
+        int64_t slots = 0;
+        {
+          py::gil_scoped_release release;
+          static const char eos[] = "</s>";
+          auto ws = [](uint8_t c) {
+            return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r' || c == 0;
+          };
+          std::vector<int64_t> cuts;
+          for (int64_t i = 0; i < n; i++) {
+            const int64_t s = o[i], e = o[i + 1];
+            if (e - s <= longer) {
+              continue;  // done by the per-line launch
+            }
+            cuts.clear();
+            if (std::search(b + s, b + e, eos, eos + 4) == b + e) {
+              int64_t t = s + seg, prev = s;
+              while (t < e - seg / 2) {
+                const int64_t stop = std::min(e, t + seg / 2);
+                int64_t p = t;
+                while (p < stop && !ws(b[p])) {
+                  p++;
+                }
+                if (p < stop && p + 1 < e - 1) {
+                  cuts.push_back(p + 1);
+                  prev = p + 1;
+                }
+                t = std::max(t + seg / 2, prev + seg);
+              }
+            }
+            if (cuts.empty()) {
+              rows.insert(rows.end(), {i, s, e, -1});
+              continue;
+            }
+            comb.insert(comb.end(), {i, slots, (int64_t)cuts.size() + 1});
+            int64_t a = s;
+            for (int64_t c : cuts) {
+              rows.insert(rows.end(), {i, a, c, slots++});
+              a = c;
+            }
+            rows.insert(rows.end(), {i, a, e, slots++});
+          }
+        }
+        py::array_t<int64_t> r({(py::ssize_t)rows.size() / 4, (py::ssize_t)4});
+        std::copy(rows.begin(), rows.end(), r.mutable_data());
+        py::array_t<int64_t> c({(py::ssize_t)comb.size() / 3, (py::ssize_t)3});
+        std::copy(comb.begin(), comb.end(), c.mutable_data());
+        return py::make_tuple(r, c, slots);
+      });
 
   m.def(
       "train",
@@ -864,5 +940,23 @@ PYBIND11_MODULE(fasttext_pybind, m) {
             return std::pair<std::vector<py::str>, std::vector<int32_t>>(
                 transformedSubwords, ngrams);
           })
-      .def("isQuant", [](fasttext::FastText& m) { return m.isQuant(); });
+      .def("isQuant", [](fasttext::FastText& m) { return m.isQuant(); })
+      .def(
+          "getDenseRows",
+          [](fasttext::FastText& m, bool output) {
+            // the input or output matrix as floats, rebuilt from the codes for quantized models
+            const int64_t n = m.rows(output), d = m.getArgs().dim;
+            py::array_t<float> a({n, d});
+            float* dst = a.mutable_data();
+            {
+              py::gil_scoped_release release;
+              m.copyRows(output, dst);
+            }
+            return a;
+          })
+      .def("getPruneMap", [](fasttext::FastText& m) {
+        // row offset of each n-gram bucket after pruning (-1: pruned away); empty if not pruned
+        std::vector<int32_t> v = m.getDictionary()->pruneMap();
+        return py::array_t<int32_t>(v.size(), v.data());
+      });
 }

@@ -985,6 +985,21 @@ bool FastText::isQuant() const {
   return quant_;
 }
 
+int64_t FastText::rows(bool output) const {
+  return (output ? output_ : input_)->size(0);
+}
+
+void FastText::copyRows(bool output, real* dst) const {
+  const Matrix& m = output ? *output_ : *input_;
+  const int64_t n = m.size(0), d = m.size(1);
+  Vector v(d);
+  for (int64_t i = 0; i < n; i++) {
+    v.zero();
+    m.addRowToVector(v, i);
+    std::copy(v.data(), v.data() + d, dst + i * d);
+  }
+}
+
 bool comparePairs(
     const std::pair<real, std::string>& l,
     const std::pair<real, std::string>& r) {

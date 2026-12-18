@@ -180,7 +180,10 @@ Command line:
 ```
 
 - The arguments after the input file are `k`, the probability threshold and the number of threads.
-- The output keeps the input order.
+- The output keeps the input order. Reading, scoring and writing overlap.
+- Servers with several CPU sockets: the model is in the memory of one socket. Try
+  `numactl --interleave=all ./fasttext predict-prob ...`. On a 2-socket AMD EPYC 7763, GlotLID v4 on 48
+  threads was 1.9x faster; on a 4-socket Intel Xeon E7 v2 it was 10% slower.
 
 ### GPU prediction
 
@@ -190,15 +193,19 @@ labels, probs = model.predict(list_of_lines, k=1, threads=16, device="cuda")
 
 - `device` is `"cuda"`, `"cuda:1"`, a list such as `["cuda:0", "cuda:1"]`, `"mps"` (Apple silicon) or any
   PyTorch device.
-- On CUDA with Triton, for models without word n-grams, the GPU does all the work: features, average,
-  output layer, top label. The CPU only copies the text. Other cases: the CPU builds the features with
-  `threads` threads, and the GPU does the rest. If the GPU kernels cannot run (e.g. no C compiler for
+- Every model works: softmax, hs, ova and ns losses, character and word n-grams, quantized models
+  (rebuilt as floats on the device).
+- On CUDA with Triton the GPU does all the work: features, average, output layer, top label. The CPU only
+  copies the text. On other devices the CPU builds the features with `threads` threads, and the device does
+  the rest. If the GPU kernels cannot run (e.g. no C compiler for
   Triton), a warning, then the CPU builds the features.
 - `as_arrays=True` returns label ids (int32, -1 for no label) and probabilities (float32) as arrays.
   This is faster than lists.
 - The batch size follows each device's free memory (or `batch_size=`).
 - Top labels are the CPU's; probabilities differ in the last float digits.
-- Needs PyTorch, a list of lines, and an unquantized model (`.bin`) with `-loss softmax`, `hs` or `ova`.
+- Needs PyTorch and a list of lines.
+- A document much longer than the rest of its batch is split into pieces of about 4 KB that run in
+  parallel; the result is the same.
 - `hs` and `ova` on Apple's GPU (`mps`) are slower than the CPU: use the CPU there.
 - GlotLID v4 (2,580 labels), 1.48M CommonLID lines, lines/s (x86 server, NVIDIA L40S):
 
@@ -284,7 +291,7 @@ model.save_model("model.bin")
 - Writes `model.ftz`, a smaller model that loses a little accuracy.
 - `-cutoff` keeps that many words and n-grams; `-retrain` then fine-tunes the model on `-input`.
 - `-qnorm` quantizes the norms separately; `-qout` also quantizes the output layer.
-- `test`, `predict` and the Python API work the same on `.ftz` models. GPU prediction does not.
+- `test`, `predict`, the Python API and GPU prediction work the same on `.ftz` models.
 
 ### Word representation learning
 
