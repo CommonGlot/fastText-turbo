@@ -7,8 +7,11 @@ string to a group of threads). It builds what Dictionary::getLine gives predict:
 vocabulary word gives its id, then every word the n-gram buckets of BOW + word + EOW. A lane at a word's
 start hashes the word and looks it up; a lane at a character's start hashes the n-grams that start there;
 the input rows are read as tiles. The features and their count are the CPU's; the sum runs in another
-order, so the last float digits can differ. Not covered (gpu.py builds the features on the CPU instead):
-wordNgrams > 1. The input is valid UTF-8 (the UTF-8 of Python str), each line closed by a newline.
+order, so the last float digits can differ. Word n-grams (wordNgrams > 1): the hashes of the line's words (labels
+skipped, out-of-vocabulary words kept, EOS last) go to a scratch row in order; after a barrier, one lane per word
+combines its hash with the next n - 1 (Dictionary::addWordNgrams: h = h * 116049371 + hash, in 64 bits, hashes
+sign-extended) and adds the rows nwords + h mod bucket. Not covered (gpu.py builds the features on the CPU
+instead): quantized models. The input is valid UTF-8 (the UTF-8 of Python str), each line closed by a newline.
 
 top1: one pass over (batch x labels) logits: the top label and its probability (online softmax)."""
 import numpy as np
@@ -29,7 +32,7 @@ def lanes(dp):
 
 def supported(model):
     a = model.f.getArgs()
-    return a.wordNgrams <= 1 and not model.is_quantized()
+    return not model.is_quantized() and (a.wordNgrams <= 1 or a.bucket > 0)
 
 
 def _fnv(b):
@@ -75,7 +78,8 @@ def _ngrams(buf, q, hh, nch, act, acc, cnt, W, nwords, bucket, dim, d, dm, MINN:
 
 @triton.jit
 def _lines_kernel(buf, loff, table, tmask, vbytes, voff, vtype, W, hidden, nfeat, eos_wid, label, label_len,
-                  nwords, bucket, dim, MINN: tl.constexpr, MAXN: tl.constexpr, BB: tl.constexpr, DP: tl.constexpr):
+                  nwords, bucket, dim, wh, eos_hash, MINN: tl.constexpr, MAXN: tl.constexpr, BB: tl.constexpr,
+                  DP: tl.constexpr, WN: tl.constexpr):
     l = tl.program_id(0)
     s = tl.load(loff + l)
     e = tl.load(loff + l + 1)
@@ -88,6 +92,8 @@ def _lines_kernel(buf, loff, table, tmask, vbytes, voff, vtype, W, hidden, nfeat
     c_lab = 0  # flags of a word that started in an earlier step
     c_lit = 0
     cs = s
+    nw = 0  # words so far (word n-grams)
+    base = s + l.to(tl.int64)  # scratch row of this line: at most (e - s) words + EOS
     while (cs < e) & (done == 0):
         p = cs + ar
         pm = p < e
@@ -151,6 +157,11 @@ def _lines_kernel(buf, loff, table, tmask, vbytes, voff, vtype, W, hidden, nfeat
         acc += tl.load(W + (eos_wid + 0 * p).to(tl.int64)[:, None] * dim + d[None, :],
                        mask=em[:, None] & dm[None, :], other=0.0)
         cnt += tl.sum(em.to(tl.int32), 0)
+        if WN > 1:
+            wsel = start & valid & (isl == 0)  # Dictionary::getLine's word_hashes
+            wi = wsel.to(tl.int32)
+            tl.store(wh + base + nw + (tl.cumsum(wi, 0) - wi), h.to(tl.int32, bitcast=True), mask=wsel)
+            nw += tl.sum(wi, 0)
         if MAXN > 0:
             ng = valid & (lab == 0) & (litw == 0)
             acc, cnt = _ngrams(buf, p, tl.full([BB], 0, tl.uint32) + _step(tl.full([], _BASIS, tl.uint32), tl.full([], 60, tl.uint8)),
@@ -161,6 +172,24 @@ def _lines_kernel(buf, loff, table, tmask, vbytes, voff, vtype, W, hidden, nfeat
         c_lab = tl.sum(tl.where(ar == BB - 1, lab, 0), 0)
         c_lit = tl.sum(tl.where(ar == BB - 1, litw, 0), 0)
         cs += BB
+    if WN > 1:
+        if done == 0:  # the EOS at the newline (a literal EOS is already the last word)
+            tl.store(wh + base + nw, eos_hash)
+            nw += 1
+        tl.debug_barrier()
+        mul = tl.full([], 116049371, tl.uint64)
+        for k0 in range(0, nw, BB):
+            k = k0 + ar
+            km = k < nw
+            hw = tl.load(wh + base + k, mask=km, other=0).to(tl.int64).to(tl.uint64, bitcast=True)
+            for j in tl.static_range(1, WN):
+                mj = km & (k + j < nw)
+                hj = tl.load(wh + base + k + j, mask=mj, other=0).to(tl.int64).to(tl.uint64, bitcast=True)
+                hw = hw * mul + hj
+                fid = nwords + (hw % bucket.to(tl.uint64)).to(tl.int32)
+                acc += tl.load(W + fid.to(tl.int64)[:, None] * dim + d[None, :], mask=mj[:, None] & dm[None, :],
+                               other=0.0)
+                cnt += tl.sum(mj.to(tl.int32), 0)
     out = tl.sum(acc, 0)
     if cnt > 0:
         out = out * (1.0 / cnt.to(tl.float64)).to(tl.float32)
@@ -194,7 +223,9 @@ class DeviceFeatures:
     def __init__(self, model, device, W):
         a = model.f.getArgs()
         self.dev = torch.device(device)
-        self.minn, self.maxn, self.bucket = a.minn, a.maxn, a.bucket
+        self.minn, self.maxn, self.bucket, self.wn = a.minn, a.maxn, a.bucket, max(1, a.wordNgrams)
+        h = _fnv(b"</s>")
+        self.eos_hash = h - (1 << 32) if h >= 1 << 31 else h
         words = model.get_words(on_unicode_error="surrogateescape")
         labels = model.get_labels(on_unicode_error="surrogateescape")
         self.nwords = len(words)
@@ -223,10 +254,12 @@ class DeviceFeatures:
     def hidden(self, buf, off, n, hid, nf):
         """Averaged input rows of the n lines in buf (offsets off, n + 1 values) into hid [n, dim]; nf: features per line."""
         if n:
+            # word hashes of each line (word n-grams only); per call, as two driver threads share a device
+            wh = torch.empty(buf.numel() + n + 1 if self.wn > 1 else 1, dtype=torch.int32, device=self.dev)
             _lines_kernel[(n,)](buf, off, self.table, self.tmask, self.vbytes, self.voff, self.vtype, self.W, hid, nf,
                                 self.eos_wid, self.label, self.label_len, self.nwords, self.bucket, self.dim,
-                                MINN=max(self.minn, 1), MAXN=max(self.maxn, 0), BB=lanes(self.dp), DP=self.dp,
-                                num_warps=WARPS)
+                                wh, self.eos_hash, MINN=max(self.minn, 1), MAXN=max(self.maxn, 0), BB=lanes(self.dp),
+                                DP=self.dp, WN=self.wn, num_warps=WARPS)
 
 
 def top1(logits, lab, p):

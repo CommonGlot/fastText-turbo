@@ -2,7 +2,7 @@
 # PyTorch is needed only here.
 #
 # Two ways, both with the CPU predict's labels:
-# - "device" (CUDA with Triton, a model without word n-grams): the devices do all the work. Each device has
+# - "device" (CUDA with Triton, an unquantized model): the devices do all the work. Each device has
 #   a few driver threads; a driver takes the next batch, copies its lines' UTF-8 into pinned memory
 #   (getBytesList, C++ threads without the GIL), and its device builds the features and their average
 #   (gpu_kernels.py), multiplies by the output matrix (cuBLAS, fp32) and takes the top label and its
@@ -226,7 +226,7 @@ def _device_features(model, devices, features):
         except ImportError:
             ok = False
     if features == "device" and not ok:
-        raise ValueError("features='device' needs CUDA devices, Triton and a model without word n-grams")
+        raise ValueError("features='device' needs CUDA devices, Triton and a model that is not quantized")
     return ok
 
 
@@ -268,7 +268,7 @@ def predict(model, lines, k, threshold, threads, device, on_unicode_error="stric
     """lines: a list of str, each one line of text (a line break inside counts as a space).
 
     features: "device" (built on the devices; the CPU only copies the text), "cpu" (built by the CPU
-    threads), or None: "device" when the devices can (CUDA with Triton, a model without word n-grams).
+    threads), or None: "device" when the devices can (CUDA with Triton, an unquantized model).
 
     device_workers: driver threads per device (default: DEVICE_DRIVERS with features on the device, else
     2, or 3 with 32+ threads), each on a stream of its own, so that one batch's copies and result overlap

@@ -383,6 +383,19 @@ inline Register LoadU(const float* p) { return _mm_loadu_ps(p); }
 inline void StoreU(float* p, Register r) { _mm_storeu_ps(p, r); }
 #endif
 
+/* Rows of a line are scattered over a large matrix, so most of them miss the cache. Each averaging loop asks for
+ * the row kPrefetch rows ahead while it adds the current one (the sums do not change). */
+#ifndef FT_PREFETCH
+#define FT_PREFETCH 8
+#endif
+constexpr size_t kPrefetch = FT_PREFETCH;
+inline void prefetchSpan(const real* p, int64_t n) {
+  for (int64_t k = 0; k < n; k += 64 / sizeof(real)) {
+    __builtin_prefetch(p + k);
+  }
+  __builtin_prefetch(p + n - 1);  // the last line, when the row does not start on a line
+}
+
 /* Faster routine for averaging rows of a matrix on x86.
  * The idea here is to keep the accumulators in registers if possible. */
 #if defined(__AVX512F__) || defined(__AVX__) || defined(__SSE__)
@@ -410,6 +423,9 @@ template <unsigned Cols> void averageRowsFast(Vector& x, const std::vector<int32
   }
   // Add the rows after the first.
   for (++row; row != rows.cend(); ++row) {
+    if (kPrefetch && rows.cend() - row > int64_t(kPrefetch)) {
+      prefetchSpan(matrix.data() + matrix.cols() * row[kPrefetch], Cols);
+    }
     base = reinterpret_cast<const Register*>(matrix.data() + matrix.cols() * *row);
     for (unsigned i = 0; i < RegisterCount; ++i) {
       accum[i] = Add(accum[i], base[i]);
@@ -438,6 +454,9 @@ void averageBlock(real* out, const std::vector<int32_t>& rows, const real* data,
     accum[i] = LoadU(base + i * W);
   }
   for (size_t r = 1; r < rows.size(); ++r) {
+    if (kPrefetch && r + kPrefetch < rows.size()) {
+      prefetchSpan(data + cols * rows[r + kPrefetch] + off, Regs * W);
+    }
     base = data + cols * rows[r] + off;
     for (unsigned i = 0; i < Regs; ++i) {
       accum[i] = Add(accum[i], LoadU(base + i * W));
@@ -448,6 +467,47 @@ void averageBlock(real* out, const std::vector<int32_t>& rows, const real* data,
     StoreU(out + off + i * W, Multiply(accum[i], m));
   }
 }
+
+/* The last columns in one pass over the rows: Regs registers and a tail of fewer than one register's floats. */
+template <unsigned Regs>
+void averageBlockTail(real* out, const std::vector<int32_t>& rows, const real* data, int64_t cols, int64_t off,
+                      real mul, int64_t tail) {
+  constexpr int64_t W = sizeof(Register) / 4;
+  Register accum[Regs > 0 ? Regs : 1];
+  real t[W];
+  const real* base = data + cols * rows[0] + off;
+  for (unsigned i = 0; i < Regs; ++i) {
+    accum[i] = LoadU(base + i * W);
+  }
+  for (int64_t k = 0; k < tail; ++k) {
+    t[k] = base[Regs * W + k];
+  }
+  for (size_t r = 1; r < rows.size(); ++r) {
+    if (kPrefetch && r + kPrefetch < rows.size()) {
+      prefetchSpan(data + cols * rows[r + kPrefetch] + off, Regs * W + tail);
+    }
+    base = data + cols * rows[r] + off;
+    for (unsigned i = 0; i < Regs; ++i) {
+      accum[i] = Add(accum[i], LoadU(base + i * W));
+    }
+    for (int64_t k = 0; k < tail; ++k) {
+      t[k] += base[Regs * W + k];
+    }
+  }
+  const Register m = Set1(mul);
+  for (unsigned i = 0; i < Regs; ++i) {
+    StoreU(out + off + i * W, Multiply(accum[i], m));
+  }
+  for (int64_t k = 0; k < tail; ++k) {
+    out[off + Regs * W + k] = t[k] * mul;
+  }
+}
+
+/* Rows averaged with as few passes over the row list as the registers allow: every pass reads each row again,
+ * and the rows of a long document do not stay in the cache. Columns go in blocks of 8 registers until at most
+ * kOnePass registers are left, which take one more pass with the tail (d = 100 on AVX: one pass, where blocks of
+ * 8 and 1 registers and single columns took nine). Each column adds the rows in the order of addRowToVector. */
+constexpr int64_t kOnePass = 13;
 
 void averageRowsBlocked(Vector& x, const std::vector<int32_t>& rows, const DenseMatrix& matrix) {
   if (rows.empty()) {
@@ -461,18 +521,15 @@ void averageRowsBlocked(Vector& x, const std::vector<int32_t>& rows, const Dense
   real* out = x.data();
   const real mul = 1.0 / rows.size();
   int64_t off = 0;
-  for (; off + 8 * W <= cols; off += 8 * W) {
+  for (; cols - off > kOnePass * W; off += 8 * W) {
     averageBlock<8>(out, rows, data, cols, off, mul);
   }
-  for (; off + W <= cols; off += W) {
-    averageBlock<1>(out, rows, data, cols, off, mul);
-  }
-  for (; off < cols; ++off) {
-    real sum = data[cols * rows[0] + off];
-    for (size_t r = 1; r < rows.size(); ++r) {
-      sum += data[cols * rows[r] + off];
-    }
-    out[off] = sum * mul;
+  const int64_t tail = (cols - off) % W;
+  switch ((cols - off) / W) {
+#define FT_TAIL(n) case n: averageBlockTail<n>(out, rows, data, cols, off, mul, tail); break;
+    FT_TAIL(0) FT_TAIL(1) FT_TAIL(2) FT_TAIL(3) FT_TAIL(4) FT_TAIL(5) FT_TAIL(6)
+    FT_TAIL(7) FT_TAIL(8) FT_TAIL(9) FT_TAIL(10) FT_TAIL(11) FT_TAIL(12) FT_TAIL(13)
+#undef FT_TAIL
   }
 }
 #endif
@@ -492,6 +549,9 @@ template <unsigned Cols> void averageRowsFast(Vector& x, const std::vector<int32
     accum[i] = base[i];
   }
   for (size_t r = 1; r < rows.size(); ++r) {
+    if (kPrefetch && r + kPrefetch < rows.size()) {
+      prefetchSpan(matrix.data() + matrix.cols() * rows[r + kPrefetch], Cols);
+    }
     base = matrix.data() + matrix.cols() * rows[r];
     for (unsigned i = 0; i < Cols; ++i) {
       accum[i] += base[i];
@@ -540,8 +600,11 @@ void DenseMatrix::averageRowsToVector(Vector& x, const std::vector<int32_t>& row
   }
 #endif
   x.zero();
-  for (auto it = rows.cbegin(); it != rows.cend(); ++it) {
-    addRowToVector(x, *it);
+  for (size_t r = 0; r < rows.size(); ++r) {
+    if (kPrefetch && r + kPrefetch < rows.size()) {
+      prefetchSpan(data() + cols() * rows[r + kPrefetch], cols());
+    }
+    addRowToVector(x, rows[r]);
   }
   x.mul(1.0 / rows.size());
 }

@@ -11,6 +11,7 @@
 #include <queue>
 #include <sstream>
 #include <stdexcept>
+#include <future>
 #include <thread>
 #include "args.h"
 #include "autotune.h"
@@ -213,7 +214,9 @@ void printPredictions(
   }
 }
 
-// Predicts batches of lines on several threads and prints them in input order.
+// Predicts batches of lines on several threads and prints them in input order. Reading the next batch and
+// printing the previous one run alongside the prediction of the current batch, so with many threads the
+// serial reading and printing do not leave the workers idle.
 void predictParallel(
     const FastText& model,
     std::istream& in,
@@ -222,10 +225,7 @@ void predictParallel(
     bool printProb,
     int32_t threads) {
   const size_t batchSize = 1 << 16;
-  std::vector<std::string> lines;
-  std::vector<std::string> outputs(batchSize);
-  bool more = true;
-  while (more) {
+  auto readBatch = [&](std::vector<std::string>& lines) {
     lines.clear();
     std::string line;
     while (lines.size() < batchSize && std::getline(in, line)) {
@@ -235,36 +235,60 @@ void predictParallel(
       }
       lines.push_back(std::move(line));
     }
-    more = lines.size() == batchSize;
+    return lines.size() == batchSize;
+  };
+  std::vector<std::string> cur, next, out(batchSize), prev(batchSize);
+  size_t prevCount = 0;
+  bool more = readBatch(cur);
+  while (!cur.empty()) {
+    std::future<bool> reader;
+    if (more) {
+      reader = std::async(std::launch::async, [&]() { return readBatch(next); });
+    }
+    std::future<void> writer = std::async(std::launch::async, [&, prevCount]() {
+      for (size_t i = 0; i < prevCount; i++) {
+        std::cout << prev[i] << '\n';
+      }
+      std::cout.flush();
+    });
     std::vector<std::thread> workers;
     for (int32_t t = 0; t < threads; t++) {
       workers.emplace_back([&, t]() {
         std::vector<std::pair<real, std::string>> predictions;
-        for (size_t i = t; i < lines.size(); i += threads) {
-          std::istringstream iss(lines[i]);
+        for (size_t i = t; i < cur.size(); i += threads) {
+          std::istringstream iss(cur[i]);
           predictions.clear();
           model.predictLine(iss, predictions, k, threshold);
-          std::ostringstream out;
+          std::ostringstream o;
           bool first = true;
           for (const auto& prediction : predictions) {
-            out << (first ? "" : " ") << prediction.second;
+            o << (first ? "" : " ") << prediction.second;
             if (printProb) {
-              out << " " << prediction.first;
+              o << " " << prediction.first;
             }
             first = false;
           }
-          outputs[i] = out.str();
+          out[i] = o.str();
         }
       });
     }
     for (auto& worker : workers) {
       worker.join();
     }
-    for (size_t i = 0; i < lines.size(); i++) {
-      std::cout << outputs[i] << '\n';
+    writer.get();
+    std::swap(out, prev);
+    prevCount = cur.size();
+    if (more) {
+      more = reader.get();
+      std::swap(cur, next);
+    } else {
+      cur.clear();
     }
-    std::cout.flush();
   }
+  for (size_t i = 0; i < prevCount; i++) {
+    std::cout << prev[i] << '\n';
+  }
+  std::cout.flush();
 }
 
 void predict(const std::vector<std::string>& args) {
