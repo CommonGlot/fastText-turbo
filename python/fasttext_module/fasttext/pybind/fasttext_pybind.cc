@@ -954,6 +954,52 @@ PYBIND11_MODULE(fasttext_pybind, m) {
             }
             return a;
           })
+      .def(
+          "getVocabTable",
+          [](fasttext::FastText& m) {
+            // the GPU vocabulary: words then labels, an open-addressing table of 2^ceil(log2(4n)) slots keyed
+            // on fastText's hash with linear probing, the bytes of every entry, their offsets and types, and
+            // the id of </s> (-1 if absent)
+            std::shared_ptr<const fasttext::Dictionary> d = m.getDictionary();
+            const int64_t n = int64_t(d->nwords()) + d->nlabels();
+            int64_t size = 16;
+            while (size < 4 * n) {
+              size <<= 1;
+            }
+            py::array_t<int32_t> table(size);
+            py::array_t<int64_t> off(n + 1);
+            py::array_t<int8_t> type(n);
+            std::string bytes;
+            int64_t eos = -1;
+            {
+              py::gil_scoped_release release;
+              int32_t* t = table.mutable_data();
+              int64_t* o = off.mutable_data();
+              int8_t* ty = type.mutable_data();
+              std::fill(t, t + size, -1);
+              o[0] = 0;
+              for (int64_t i = 0; i < n; i++) {
+                const std::string w = d->getWord(int32_t(i));
+                int64_t sl = int64_t(d->hash(w)) & (size - 1);
+                while (t[sl] >= 0) {
+                  sl = (sl + 1) & (size - 1);
+                }
+                t[sl] = int32_t(i);
+                bytes += w;
+                o[i + 1] = int64_t(bytes.size());
+                ty[i] = i < d->nwords() ? 0 : 1;
+                if (eos < 0 && w == fasttext::Dictionary::EOS) {
+                  eos = i;
+                }
+              }
+            }
+            if (bytes.empty()) {
+              bytes.push_back('\0');
+            }
+            py::array_t<uint8_t> vb(bytes.size());
+            std::memcpy(vb.mutable_data(), bytes.data(), bytes.size());
+            return py::make_tuple(table, vb, off, type, eos);
+          })
       .def("getPruneMap", [](fasttext::FastText& m) {
         // row offset of each n-gram bucket after pruning (-1: pruned away); empty if not pruned
         std::vector<int32_t> v = m.getDictionary()->pruneMap();

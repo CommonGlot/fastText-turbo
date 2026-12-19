@@ -5,7 +5,8 @@
 #   lines, labels, a literal EOS, tabs and non-ASCII text,
 # - with the features on the device and on the CPU, the top label is the CPU predict's on every line, the
 #   probabilities differ only in the last digits, and k = 3 with a threshold gives the CPU's labels,
-# - long lines built in segments give the CPU's feature counts and the same averages as whole lines.
+# - long lines built in segments give the CPU's feature counts and the same averages as whole lines,
+# - features=None: small word n-gram models without character n-grams use the CPU on one device, 16+ threads.
 
 import os
 import random
@@ -167,6 +168,21 @@ class TestGpuPredict(unittest.TestCase):
             self.assertGreaterEqual(float((lg[:, 0] == lc[:, 0]).mean()), 0.999)
             tol = 16 / 512 * 0.25 if kw.get("loss") == "ova" else 1e-4
             self.assertLessEqual(float(np.abs(pg - pc).max()), tol)
+
+
+    def test_cpu_features_rule(self):
+        # features=None: a small word n-gram model without character n-grams on one device with 16+ threads gets
+        # its features from the CPU, with 2 threads or on two devices from the device; same top labels either way
+        from fasttext import gpu
+        m = fasttext.train_supervised(input=self.train, dim=24, epoch=1, minCount=1, bucket=50000, thread=2,
+                                      seed=0, verbose=0, wordNgrams=2)
+        lc, _ = m.predict(self.lines, k=1, as_arrays=True)
+        for threads, dev, on in ((gpu.CPU_THREADS, "cuda", "cpu"), (2, "cuda", "device"),
+                                 (gpu.CPU_THREADS, ["cuda:0", "cuda:0"], "device")):
+            st = {}
+            lg, _ = gpu.predict(m, self.lines, 1, 0.0, threads, dev, as_arrays=True, stats=st)
+            self.assertEqual(st["features_on"], on)
+            self.assertGreaterEqual(float((lg[:, 0] == lc[:, 0]).mean()), 0.999)
 
 
 if __name__ == "__main__":

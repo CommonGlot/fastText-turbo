@@ -293,31 +293,20 @@ def _top1_kernel(L, top_lab, top_p, n, nl, BM: tl.constexpr, BN: tl.constexpr):
 class DeviceFeatures:
     """The model's vocabulary (an open-addressing table keyed on the word hash) and input matrix on one device."""
 
-    def __init__(self, model, device, W):
+    def __init__(self, model, device, W, vocab=None):
+        """vocab: model.f.getVocabTable(), built once and shared by the devices (built here if None)."""
         a = model.f.getArgs()
         self.dev = torch.device(device)
         self.minn, self.maxn, self.bucket, self.wn = a.minn, a.maxn, a.bucket, max(1, a.wordNgrams)
         h = _fnv(b"</s>")
         self.eos_hash = h - (1 << 32) if h >= 1 << 31 else h
-        words = model.get_words(on_unicode_error="surrogateescape")
-        labels = model.get_labels(on_unicode_error="surrogateescape")
-        self.nwords = len(words)
-        vocab = [w.encode("utf-8", "surrogateescape") for w in list(words) + list(labels)]
-        size = 1 << max(4, (4 * len(vocab) - 1).bit_length())
-        table = np.full(size, -1, np.int32)
-        for idx, b in enumerate(vocab):
-            sl = _fnv(b) & (size - 1)
-            while table[sl] >= 0:
-                sl = (sl + 1) & (size - 1)
-            table[sl] = idx
-        off = np.zeros(len(vocab) + 1, np.int64)
-        off[1:] = np.cumsum([len(b) for b in vocab])
+        table, vb, off, vt, self.eos_wid = vocab if vocab is not None else model.f.getVocabTable()
+        self.nwords = int((vt == 0).sum())
         T = lambda x: torch.from_numpy(x).to(self.dev)
-        self.table, self.tmask = T(table), size - 1
-        self.vbytes = T(np.frombuffer(b"".join(vocab) or b"\0", np.uint8).copy())
+        self.table, self.tmask = T(table), len(table) - 1
+        self.vbytes = T(vb)
         self.voff = T(off)
-        self.vtype = T(np.array([0] * len(words) + [1] * len(labels), np.int8))
-        self.eos_wid = next((i for i, b in enumerate(vocab) if b == b"</s>"), -1)
+        self.vtype = T(vt)
         self.label = torch.tensor(list(a.label.encode()) or [0], dtype=torch.uint8, device=self.dev)
         self.label_len = len(a.label.encode())
         pm = model.f.getPruneMap()  # quantized models with a cutoff: n-gram buckets to rows (-1: pruned away)

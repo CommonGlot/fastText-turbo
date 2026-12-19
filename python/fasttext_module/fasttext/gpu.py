@@ -42,6 +42,11 @@ HEAD_CHUNK = 4096  # lines per step of the hs and sigmoid output layers (bounds 
 # documents make many batches and every device gets some.
 BATCH_TEXT = 32768 * 300
 SPLIT_MIN = 8192  # lines; a smaller input runs as one batch (its setup on more devices costs more)
+# features=None on one device with 16+ CPU threads: a model with word n-grams, no character n-grams and fewer
+# than CPU_VOCAB words gets its features from the CPU (A100, 32 threads: Atlantic-CC 1.15-1.2x faster, the Dolma
+# NSFW/hate models up to 1.09x; register with 852k words and every larger vocabulary is faster on the device, and
+# on four devices the device is 2-2.7x faster for every model)
+CPU_VOCAB, CPU_THREADS = 500000, 16
 
 
 def drivers_per_device(on_device, threads):
@@ -93,6 +98,7 @@ class _DeviceModel:
         self.devices = [torch.device(d) for d in devices]
         inp, out = (torch.from_numpy(x) for x in _matrices(model))
         self.dim, self.nlab = inp.shape[1], out.shape[0]
+        self.nwords = inp.shape[0] - model.f.getArgs().bucket  # input rows: words, then the hash buckets
         need = (inp.numel() + out.numel()) * 4
         self.bags, self.outs, self.auto_batch = [], [], []
         for d in self.devices:
@@ -124,7 +130,9 @@ class _DeviceModel:
 
     def features_on_device(self, model):
         if self.feats is None:
-            self.feats = [self.kernels.DeviceFeatures(model, d, bag.weight) for d, bag in zip(self.devices, self.bags)]
+            vocab = model.f.getVocabTable()  # built once (C++, without the Python lock), copied to each device
+            self.feats = [self.kernels.DeviceFeatures(model, d, bag.weight, vocab)
+                          for d, bag in zip(self.devices, self.bags)]
         return self.feats
 
     def _batch_for(self, torch, d):
@@ -303,7 +311,8 @@ def predict(model, lines, k, threshold, threads, device, on_unicode_error="stric
     """lines: a list of str, each one line of text (a line break inside counts as a space).
 
     features: "device" (built on the devices; the CPU only copies the text), "cpu" (built by the CPU
-    threads), or None: "device" when the devices can (CUDA with Triton).
+    threads), or None: "device" when the devices can (CUDA with Triton), except where the CPU is faster
+    (CPU_VOCAB).
 
     device_workers: driver threads per device (default drivers_per_device), each on a stream of its own, so
     that one batch's copies and result overlap with another batch's work on the device.
@@ -325,9 +334,7 @@ def predict(model, lines, k, threshold, threads, device, on_unicode_error="stric
     on_dev = _plan(torch, model, g, features)
     names = model.get_labels(on_unicode_error=on_unicode_error)  # decoded as the CPU predict does
     kk = g.nlab if k <= 0 or k > g.nlab else k
-    bs = int(batch_size) if batch_size else _auto_batch(lines, min(g.auto_batch), len(g.devices))
     threads = max(1, int(threads))
-    nwork = len(g.devices) * max(1, int(device_workers or drivers_per_device(on_dev, threads)))
     name_arr = np.array(names, dtype=object)
 
     def rows(p, lab, counts):
@@ -344,13 +351,22 @@ def predict(model, lines, k, threshold, threads, device, on_unicode_error="stric
             return lab_rows, list(probs)
         return [row[:c] for row, c in zip(lab_rows, keep)], [row[:c] for row, c in zip(probs, keep)]
 
-    run = _predict_device if on_dev else _predict_cpu_features
+    def run(dev, part):
+        bs = int(batch_size) if batch_size else _auto_batch(part, min(g.auto_batch), len(g.devices))
+        nwork = len(g.devices) * max(1, int(device_workers or drivers_per_device(dev, threads)))
+        return (_predict_device if dev else _predict_cpu_features)(torch, model, g, part, kk, bs, threads, nwork,
+                                                                   rows, producers)
+
     # The result is millions of new lists; Python's cyclic collector would walk them again and again while
     # the drivers wait for the GIL (up to 1.9x slower on four GPUs). Nothing here makes cycles.
     was_on = gc.isenabled()
     gc.disable()
     try:
-        results, st = run(torch, model, g, lines, kk, bs, threads, nwork, rows, producers)
+        if on_dev and features is None and len(g.devices) == 1 and threads >= CPU_THREADS:
+            a = model.f.getArgs()
+            if a.wordNgrams > 1 and a.maxn == 0 and g.nwords < CPU_VOCAB:
+                on_dev = False
+        results, st = run(on_dev, lines)
     finally:
         if was_on:
             gc.enable()
