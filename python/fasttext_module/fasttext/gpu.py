@@ -42,11 +42,12 @@ HEAD_CHUNK = 4096  # lines per step of the hs and sigmoid output layers (bounds 
 # documents make many batches and every device gets some.
 BATCH_TEXT = 32768 * 300
 SPLIT_MIN = 8192  # lines; a smaller input runs as one batch (its setup on more devices costs more)
-# features=None on one device with 16+ CPU threads: a model with word n-grams, no character n-grams and fewer
-# than CPU_VOCAB words gets its features from the CPU (A100, 32 threads: Atlantic-CC 1.15-1.2x faster, the Dolma
-# NSFW/hate models up to 1.09x; register with 852k words and every larger vocabulary is faster on the device, and
-# on four devices the device is 2-2.7x faster for every model)
-CPU_VOCAB, CPU_THREADS = 500000, 16
+# features=None on one device with 32+ CPU threads: a model with word n-grams, no character n-grams and fewer
+# than CPU_VOCAB words gets the features of short lines (mean under CPU_CHARS characters) from the CPU (A100, 32
+# threads, 300-byte lines: Atlantic-CC 1.15-1.3x faster, the Dolma NSFW/hate models up to 1.12x; register with 852k
+# words and every larger vocabulary is faster on the device; on 3.9 KB documents, on four devices and with 16
+# threads (2080 Ti) the device is faster for every model, up to 2.3x)
+CPU_VOCAB, CPU_THREADS, CPU_CHARS = 500000, 32, 1000
 
 
 def drivers_per_device(on_device, threads):
@@ -312,7 +313,7 @@ def predict(model, lines, k, threshold, threads, device, on_unicode_error="stric
 
     features: "device" (built on the devices; the CPU only copies the text), "cpu" (built by the CPU
     threads), or None: "device" when the devices can (CUDA with Triton), except where the CPU is faster
-    (CPU_VOCAB).
+    (CPU_VOCAB: small word n-gram models, short lines, one device).
 
     device_workers: driver threads per device (default drivers_per_device), each on a stream of its own, so
     that one batch's copies and result overlap with another batch's work on the device.
@@ -364,7 +365,7 @@ def predict(model, lines, k, threshold, threads, device, on_unicode_error="stric
     try:
         if on_dev and features is None and len(g.devices) == 1 and threads >= CPU_THREADS:
             a = model.f.getArgs()
-            if a.wordNgrams > 1 and a.maxn == 0 and g.nwords < CPU_VOCAB:
+            if a.wordNgrams > 1 and a.maxn == 0 and g.nwords < CPU_VOCAB and _mean_len(lines) < CPU_CHARS:
                 on_dev = False
         results, st = run(on_dev, lines)
     finally:
@@ -388,14 +389,20 @@ def predict(model, lines, k, threshold, threads, device, on_unicode_error="stric
     return all_labels, all_probs
 
 
+def _mean_len(lines):
+    """Mean length in characters of up to 1,000 lines sampled evenly (1 at least)."""
+    n = len(lines)
+    step = max(1, n // 1000)
+    return max(1.0, sum(len(lines[i]) for i in range(0, n, step)) / max(1, len(range(0, n, step))))
+
+
 def _auto_batch(lines, bs, ndev):
     """The memory bound bs, lowered so that a batch holds at most BATCH_TEXT characters (mean length of up to
     1,000 sampled lines) and every device gets a batch (of SPLIT_MIN lines at least: small inputs stay on one)."""
     n = len(lines)
     if n == 0:
         return bs
-    step = max(1, n // 1000)
-    mean = max(1.0, sum(len(lines[i]) for i in range(0, n, step)) / len(range(0, n, step)))
+    mean = _mean_len(lines)
     bs = min(bs, int(BATCH_TEXT / mean), max(-(-n // ndev), SPLIT_MIN))
     return int(max(MIN_BATCH, bs))
 

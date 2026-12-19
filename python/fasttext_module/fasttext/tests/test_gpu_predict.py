@@ -6,7 +6,8 @@
 # - with the features on the device and on the CPU, the top label is the CPU predict's on every line, the
 #   probabilities differ only in the last digits, and k = 3 with a threshold gives the CPU's labels,
 # - long lines built in segments give the CPU's feature counts and the same averages as whole lines,
-# - features=None: small word n-gram models without character n-grams use the CPU on one device, 16+ threads.
+# - features=None: small word n-gram models without character n-grams use the CPU for short lines on one
+#   device with 32+ threads, the device otherwise.
 
 import os
 import random
@@ -171,18 +172,22 @@ class TestGpuPredict(unittest.TestCase):
 
 
     def test_cpu_features_rule(self):
-        # features=None: a small word n-gram model without character n-grams on one device with 16+ threads gets
+        # features=None: a small word n-gram model without character n-grams on one device with 32+ threads gets
         # its features from the CPU, with 2 threads or on two devices from the device; same top labels either way
         from fasttext import gpu
         m = fasttext.train_supervised(input=self.train, dim=24, epoch=1, minCount=1, bucket=50000, thread=2,
                                       seed=0, verbose=0, wordNgrams=2)
         lc, _ = m.predict(self.lines, k=1, as_arrays=True)
-        for threads, dev, on in ((gpu.CPU_THREADS, "cuda", "cpu"), (2, "cuda", "device"),
-                                 (gpu.CPU_THREADS, ["cuda:0", "cuda:0"], "device")):
+        docs = [" ".join([l] * 40) for l in self.lines[:300]]  # mean over CPU_CHARS: the device
+        ld, _ = m.predict(docs, k=1, as_arrays=True)
+        for lines, ref, threads, dev, on in ((self.lines, lc, gpu.CPU_THREADS, "cuda", "cpu"),
+                                             (self.lines, lc, 2, "cuda", "device"),
+                                             (self.lines, lc, gpu.CPU_THREADS, ["cuda:0", "cuda:0"], "device"),
+                                             (docs, ld, gpu.CPU_THREADS, "cuda", "device")):
             st = {}
-            lg, _ = gpu.predict(m, self.lines, 1, 0.0, threads, dev, as_arrays=True, stats=st)
+            lg, _ = gpu.predict(m, lines, 1, 0.0, threads, dev, as_arrays=True, stats=st)
             self.assertEqual(st["features_on"], on)
-            self.assertGreaterEqual(float((lg[:, 0] == lc[:, 0]).mean()), 0.999)
+            self.assertGreaterEqual(float((lg[:, 0] == ref[:, 0]).mean()), 0.999)
 
 
 if __name__ == "__main__":
