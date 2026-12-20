@@ -180,7 +180,7 @@ namespace {
 // n-grams need one bucket remainder per n-gram, and a 32-bit division costs about 25 cycles.
 struct FastMod {
   uint32_t d;
-#ifdef __SIZEOF_INT128__
+#if defined(__SIZEOF_INT128__) && !defined(FT_DIV_MOD)  // -DFT_DIV_MOD: plain h % d (for ablations)
   uint64_t m;
   // d is 0 for models without subwords; the remainder is then never taken.
   explicit FastMod(uint32_t d) : d(d), m(d ? UINT64_C(0xFFFFFFFFFFFFFFFF) / d + 1 : 0) {}

@@ -15,6 +15,13 @@
 #include "utils.h"
 #include "vector.h"
 
+/* The 8-lane sums of multiplyVectorFast(s) on x86. -DFT_EXACT gives the exact loop there too (for ablations). */
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && !defined(FT_EXACT)
+#define FT_X86_LANES 1
+#else
+#define FT_X86_LANES 0
+#endif
+
 #if defined(__AVX512F__) || defined(__AVX__) || defined(__SSE__)
 #include <immintrin.h>
 #endif
@@ -171,7 +178,7 @@ void DenseMatrix::multiplyVector(Vector& out, const Vector& vec) const {
 }
 
 void DenseMatrix::multiplyVectorFast(Vector& out, const Vector& vec) const {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if FT_X86_LANES
   // x86: every dot product uses eight partial sums, which the compiler turns
   // into SIMD (SSE/AVX) operations, for eight rows per pass. The sums are
   // added in a different order than in dotRow, so scores differ from it by
@@ -248,7 +255,7 @@ void DenseMatrix::multiplyVectorsFast(
   constexpr int64_t kRows = 8;
   const int64_t m = m_, n = n_;
   int64_t i = 0;
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#if FT_X86_LANES
   constexpr int64_t kLanes = 8;
   const int64_t nv = n - n % kLanes;
   for (; i + kRows <= m; i += kRows) {

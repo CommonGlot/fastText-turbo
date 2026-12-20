@@ -324,7 +324,12 @@ void HierarchicalSoftmaxLoss::dfs(
 
   // The more probable child first: the first leaf reached is then the greedy path's leaf, so the bound
   // heap.front() is tight early and most of the tree is pruned. The search stays exact (same top-k).
+  // -DFT_HS_LEFT_FIRST: fastText's order, left child first (for ablations).
+#ifdef FT_HS_LEFT_FIRST
+  if (false) {
+#else
   if (f > 0.5) {
+#endif
     dfs(k, threshold, tree_[node].right, score + std_log(f), heap, hidden);
     dfs(k, threshold, tree_[node].left, score + std_log(1.0 - f), heap, hidden);
   } else {

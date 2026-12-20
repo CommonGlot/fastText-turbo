@@ -8,7 +8,8 @@ big = {k if k.startswith("__label__") else "__label__" + k for k, v in st.items(
 test = [l.split(" ", 1) for l in open(f"{D}/test.txt").read().split("\n") if l]
 gold = [g for g, _ in test]; text = [t for _, t in test]
 TRAIN = os.environ.get("TRAIN", "train.txt")
-P = dict(input=f"{D}/{TRAIN}", dim=64, minn=2, maxn=5, minCount=1, bucket=1000000, epoch=5, seed=0, verbose=0,
+SEED = int(os.environ.get("SEED", "0"))
+P = dict(input=f"{D}/{TRAIN}", dim=64, minn=2, maxn=5, minCount=1, bucket=1000000, epoch=5, seed=SEED, verbose=0,
          wordNgrams=1, loss="softmax")
 LR = 0.8
 
@@ -28,7 +29,7 @@ def f1s(m):
 def run(name, fn):
     t = time.perf_counter()
     try:
-        m = fn(); r = {"run": name, "s": round(time.perf_counter() - t, 1), **f1s(m)}
+        m = fn(); r = {"run": name, "seed": SEED, "s": round(time.perf_counter() - t, 1), **f1s(m)}
     except Exception as e:
         r = {"run": name, "error": str(e)[:120]}
     print(json.dumps(r), flush=True)
