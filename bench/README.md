@@ -13,5 +13,10 @@ Set `MACHINE` to a short name; binaries go to `bin/$MACHINE/`.
 - `avgbench.sh`: prefetch distance of the row average.
 - `tricks.py`, `tricks2.py`: Bag of Tricks training, C++ and PyTorch trainers.
 - `glot_prep.py OUT`, `ablation.py`: merge ablation on a GlotLID corpus subset (needs `HF_TOKEN`).
+- `cpu_abl.sh`: CPU ablation, each change switched off at compile time (`-DFT_EXACT`, `-DFT_DIV_MOD`,
+  `-DFT_HS_LEFT_FIRST`, `-DFT_PREFETCH=0`); `SEED` and `TRAIN` for `ablation.py`.
+- `thresh.py INPUT`: GPU vs CPU, top-3 labels and labels above 0.5/0.7/0.9.
+- `agree.py lines|docs`: GPU vs CPU on all distinct lines of the GlotLID subset or all documents.
+- `probe.py`, `probe2.py`: ties of the one-vs-all models, and the worst documents against a float64 reference.
 
 Results are JSON lines in `results/`; the paper's `figures/make_tables.py` reads them.
