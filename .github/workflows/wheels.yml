@@ -40,7 +40,7 @@ jobs:
   # cancelled before it starts); re-run it, publishing waits for it.
   wheels-macos:
     name: Wheels on macOS
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: pypa/cibuildwheel@v4.3.5
