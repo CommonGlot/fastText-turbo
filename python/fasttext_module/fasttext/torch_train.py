@@ -27,10 +27,12 @@
 # learning rate up over the first share of training.
 #
 # Several devices (device=["cuda:0", "cuda:1", ...] or "cuda:all"): local SGD. Each device trains a copy of the model
-# on its share of the examples; every sync_every updates the copies are merged. merge="touched" (default): an input row
-# gets the mean change of the copies that changed it, and an output (label) row the changes of the copies weighted by
-# how many lines of that label each saw, so a rare label or n-gram seen on one device keeps its whole update;
-# merge="mean": plain averaging (which divides such updates by the number of devices). The learning-rate schedule
+# on its share of the examples; every sync_every updates the copies are merged. merge="mean" (default): plain averaging, with
+# NCCL on CUDA. merge="touched": an input row gets the mean change of the copies that changed it, and an output
+# (label) row the changes of the copies weighted by how many lines of that label each saw, so a row seen on one
+# device keeps its whole update; it keeps a second copy of the weights per device. In our tests (a GlotLID subset
+# with 40 lines for each of 178 labels, three seeds, and the eight Bag of Tricks datasets) both gave the same
+# accuracy, so the cheaper mean is the default. The learning-rate schedule
 # counts the tokens of all devices.
 #
 # PyTorch is needed only here: pip install fasttext-turbo[gpu].
@@ -176,6 +178,21 @@ def _average(torch, replicas):
                 get(r).copy_(acc.to(r.dev))
 
 
+def _average_comm(torch, replicas):
+    """merge="mean" on distinct CUDA devices: one NCCL reduce of each matrix onto the first device, divided by the
+    number of copies, and one broadcast. The same mean as _average; sums run in another order, so the last float
+    digits can differ."""
+    import torch.cuda.comm as comm
+
+    with torch.no_grad():
+        devs = [r.dev.index for r in replicas]
+        for get in (lambda r: r.emb.weight, lambda r: r.W):
+            acc = comm.reduce_add([get(r).detach() for r in replicas], destination=devs[0])
+            acc.div_(len(replicas))
+            comm.broadcast(acc, out=[get(r).data for r in replicas])
+            del acc
+
+
 def _merge_touched_comm(torch, replicas):
     """merge="touched" on CUDA devices with collectives (torch.cuda.comm, NCCL): every device takes its change
     since the last merge and marks the rows it changed; the changes and marks are summed onto the first device in
@@ -249,7 +266,7 @@ def _merge_touched(torch, replicas, block=262144):
 
 def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, output_lr_scale=None,
                            row_update="mean", sync_every=200, optimizer="sgd", warmup=0.01, dictionary=None,
-                           merge="touched", **kwargs):
+                           merge="mean", **kwargs):
     """Train a supervised model with PyTorch and return it as a fastText model.
 
     Takes the arguments of train_supervised (input, lr, dim, epoch, minCount, minn, maxn, wordNgrams, bucket,
@@ -269,7 +286,7 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
       warmup: share of training over which the learning rate ramps up from 0 before the linear decay (default 0.01),
       dictionary: a file to cache the dictionary in: read when it was built from the same input file with the same
         dictionary settings, otherwise built (single-threaded, minutes on large corpora) and written there.
-      merge: with several devices, "touched" (default) or "mean" (see the module notes).
+      merge: with several devices, "mean" (default) or "touched" (see the module notes).
       workers defaults to `thread`, at least 3 C++ feed threads per device (one thread makes ~180k GlotLID lines/s
         with crops; an L40S trains ~580k/s, four in one process ~2M/s).
     """
@@ -308,9 +325,10 @@ def train_supervised_torch(*kargs, device=None, batch_size=1024, workers=None, o
     tree = ft.f.hierarchicalSoftmaxTree() if loss == "hs" else None
     track = len(devs) > 1 and merge == "touched"
     replicas = [_Replica(torch, d, inp, out, loss, tree, optimizer, track) for d in devs]
+    comm_ok = all(d.type == "cuda" for d in devs) and len({d.index for d in devs}) == len(devs)
     if not track:
-        merge_fn = _average
-    elif all(d.type == "cuda" for d in devs) and len({d.index for d in devs}) == len(devs):
+        merge_fn = _average_comm if comm_ok and len(devs) > 1 else _average
+    elif comm_ok:
         merge_fn = _merge_touched_comm
     else:
         merge_fn = _merge_touched

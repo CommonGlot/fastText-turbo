@@ -273,8 +273,8 @@ model.save_model("model.bin")
 - `optimizer`: `"sgd"` (fastText's update, default), `"adagrad"` or `"adam"`; `warmup`: share of training
   with a rising learning rate.
 - Several devices train copies of the model and merge them every `sync_every` updates. The default
-  `merge="touched"` keeps the whole update of a rare label trained on one device; `merge="mean"` divides it
-  by the number of devices.
+  `merge="mean"` averages them. `merge="touched"` gives a row the mean change of only the devices that
+  changed it; it needs a second copy of the weights per device and gave the same accuracy in our tests.
 - `dictionary="dict.bin"` caches the dictionary for the next run on the same input.
 - `workers` defaults to `thread` (at least 3 per device). On CUDA the copies are merged with NCCL collectives.
 - Accuracy is close to the C++ trainer's: on a 10-label test with 600k lines, P@1 0.813 with softmax (C++
