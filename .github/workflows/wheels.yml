@@ -92,7 +92,8 @@ jobs:
   publish:
     name: Publish to PyPI
     if: github.event_name == 'release'
-    needs: [wheels, wheels-macos, numpy1, sdist]
+    # macOS runners often get no machine; the other wheels do not wait for them.
+    needs: [wheels, numpy1, sdist]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -107,3 +108,23 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+  publish-macos:
+    name: Publish macOS wheels to PyPI
+    if: github.event_name == 'release'
+    # re-run the macOS job if it was cancelled; this job then adds its wheels
+    needs: [wheels-macos, publish]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-macos
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
