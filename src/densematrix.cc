@@ -15,6 +15,17 @@
 #include "utils.h"
 #include "vector.h"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64) || defined(_M_IX86)
+#include <xmmintrin.h>
+#define FT_PREFETCH_LINE(p) _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0)
+#else
+#define FT_PREFETCH_LINE(p) ((void)(p))
+#endif
+#else
+#define FT_PREFETCH_LINE(p) __builtin_prefetch(p)
+#endif
+
 /* The 8-lane sums of multiplyVectorFast(s) on x86. -DFT_EXACT gives the exact loop there too (for ablations). */
 #if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && !defined(FT_EXACT)
 #define FT_X86_LANES 1
@@ -398,9 +409,9 @@ inline void StoreU(float* p, Register r) { _mm_storeu_ps(p, r); }
 constexpr size_t kPrefetch = FT_PREFETCH;
 inline void prefetchSpan(const real* p, int64_t n) {
   for (int64_t k = 0; k < n; k += 64 / sizeof(real)) {
-    __builtin_prefetch(p + k);
+    FT_PREFETCH_LINE(p + k);
   }
-  __builtin_prefetch(p + n - 1);  // the last line, when the row does not start on a line
+  FT_PREFETCH_LINE(p + n - 1);  // the last line, when the row does not start on a line
 }
 
 /* Faster routine for averaging rows of a matrix on x86.
