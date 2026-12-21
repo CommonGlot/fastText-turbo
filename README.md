@@ -5,7 +5,7 @@ and text classification. It keeps fastText's Python module (`import fasttext`), 
 files, and adds faster prediction and a few training options.
 
 - **Same models** as fastText, loadable in either library.
-- **Same labels, faster:** about 4x on one x86 core, 1.7x on Apple silicon.
+- **Same labels, faster:** GlotLID v4 3.2x faster on one x86 core, 1.5x on Apple silicon.
 - **Faster hierarchical softmax and `.ftz`.**
 - **Multi-threaded prediction**, output in input order.
 - **GPU prediction**: the whole model on the GPU, 3.2M lines/s on one L40S.
@@ -85,8 +85,8 @@ make opt
 
 - Builds the command-line tool `./fasttext` with `-O3 -march=native`.
 - `-march=native` makes the binary fast on this CPU; it may not run on older CPUs.
-- On x86 such a build is faster than the generic wheels. GlotLID v4 on one core: 4.2x faster than
-  official fastText with `make opt`, 2.7x with generic SSE flags.
+- On x86 such a build is faster than the generic wheels. GlotLID v4 on one core: 3.2x faster than
+  official fastText, both built with `make opt`.
 - Plain `make` builds without `-O3`; `make debug` builds for a debugger.
 
 ### Building with cmake
@@ -170,8 +170,7 @@ labels, probs = model.predict(list_of_lines, k=1, threads=8)
 
 - A list gives one prediction per item, in the same order.
 - The list is scored in batches shared among `threads` threads, without the GIL.
-- The output is the same as one call per line. With GlotLID (dimension 96, 2,060 labels) and 100k
-  lines: 1.4x faster than one call per line with one thread, 8.6x with eight.
+- The output is the same as one call per line.
 
 Command line:
 
@@ -182,8 +181,7 @@ Command line:
 - The arguments after the input file are `k`, the probability threshold and the number of threads.
 - The output keeps the input order. Reading, scoring and writing overlap.
 - Servers with several CPU sockets: the model is in the memory of one socket. Try
-  `numactl --interleave=all ./fasttext predict-prob ...`. On a 2-socket AMD EPYC 7763, GlotLID v4 on 48
-  threads was 1.9x faster; on a 4-socket Intel Xeon E7 v2 it was 10% slower.
+  `numactl --interleave=all ./fasttext predict-prob ...` and time both; it can be faster or slower.
 
 ### GPU prediction
 
@@ -207,7 +205,7 @@ labels, probs = model.predict(list_of_lines, k=1, threads=16, device="cuda")
 - A document much longer than the rest of its batch is split into pieces of about 4 KB that run in
   parallel; the result is the same.
 - `hs` and `ova` on Apple's GPU (`mps`) are slower than the CPU: use the CPU there.
-- GlotLID v4 (2,580 labels), 1.48M CommonLID lines, lines/s (x86 server, NVIDIA L40S):
+- GlotLID v4 (2,581 labels), 1.48M CommonLID lines, lines/s (x86 server, NVIDIA L40S):
 
   | | CPU, 48 threads | 1 GPU | 2 GPUs | 3 GPUs | 4 GPUs |
   |---|---|---|---|---|---|
@@ -277,8 +275,8 @@ model.save_model("model.bin")
   changed it; it needs a second copy of the weights per device and gave the same accuracy in our tests.
 - `dictionary="dict.bin"` caches the dictionary for the next run on the same input.
 - `workers` defaults to `thread` (at least 3 per device). On CUDA the copies are merged with NCCL collectives.
-- Accuracy is close to the C++ trainer's: on a 10-label test with 600k lines, P@1 0.813 with softmax (C++
-  0.812), 0.755 with hs (0.742), 0.813 with ova (0.804).
+- On the eight datasets of Bag of Tricks, one GPU with SGD at 4x fastText's learning rate is within 0.4
+  points of fastText's accuracy. Four GPUs need 16x.
 - The C++ trainer (`train_supervised`, `fasttext supervised`) is unchanged and stays the fastest on CPU.
 
 ### Quantization
