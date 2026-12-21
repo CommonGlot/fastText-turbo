@@ -309,6 +309,21 @@ def _probe(torch, model, g, strict):
 
 def predict(model, lines, k, threshold, threads, device, on_unicode_error="strict", batch_size=None,
             producers=None, stats=None, device_workers=None, features=None, as_arrays=False):
+    """See _predict. The scores are fp32 matrix products: TF32 (torch.set_float32_matmul_precision("high") or
+    allow_tf32 in the caller's script) would round the inputs to 10 bits, so it is turned off for the call."""
+    torch = _torch()
+    m = torch.backends.cuda.matmul
+    old = m.allow_tf32
+    m.allow_tf32 = False
+    try:
+        return _predict(model, lines, k, threshold, threads, device, on_unicode_error, batch_size, producers,
+                        stats, device_workers, features, as_arrays)
+    finally:
+        m.allow_tf32 = old
+
+
+def _predict(model, lines, k, threshold, threads, device, on_unicode_error="strict", batch_size=None,
+             producers=None, stats=None, device_workers=None, features=None, as_arrays=False):
     """lines: a list of str, each one line of text (a line break inside counts as a space).
 
     features: "device" (built on the devices; the CPU only copies the text), "cpu" (built by the CPU

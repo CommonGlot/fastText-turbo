@@ -103,6 +103,22 @@ class TestGpuPredict(unittest.TestCase):
         self.assertEqual(labels, [(names[i],) if i >= 0 else () for i in top] if isinstance(labels[0], tuple)
                          else [[names[i]] if i >= 0 else [] for i in top])
 
+    def test_tf32_off(self):  # a caller's TF32 setting must not change the scores, and is restored after the call
+        from fasttext import gpu
+        m = fasttext.train_supervised(input=self.train, dim=24, epoch=1, minCount=1, thread=2, seed=0, verbose=0)
+        mm = torch.backends.cuda.matmul
+        old = mm.allow_tf32
+        try:
+            mm.allow_tf32 = False
+            l0, p0 = gpu.predict(m, self.lines, 3, 0.0, 2, "cuda", as_arrays=True)
+            mm.allow_tf32 = True
+            l1, p1 = gpu.predict(m, self.lines, 3, 0.0, 2, "cuda", as_arrays=True)
+            self.assertTrue(mm.allow_tf32)
+            np.testing.assert_array_equal(l0, l1)
+            np.testing.assert_array_equal(p0, p1)
+        finally:
+            mm.allow_tf32 = old
+
     def test_words_only(self):
         self._check(wordNgrams=1)
 
