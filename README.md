@@ -5,7 +5,7 @@ and text classification. It keeps fastText's Python module (`import fasttext`), 
 files, and adds faster prediction and a few training options.
 
 - **Same models** as fastText, loadable in either library.
-- **Same labels, faster:** GlotLID v4 3.2x faster on one x86 core, 1.5x on Apple silicon.
+- **Same labels, faster:** GlotLID v4 2.9x faster on one x86 core, 1.8x on Apple silicon.
 - **Faster hierarchical softmax and `.ftz`.**
 - **Multi-threaded prediction**, output in input order.
 - **GPU prediction**: the whole model on the GPU, 3.2M lines/s on one L40S.
@@ -85,7 +85,7 @@ make opt
 
 - Builds the command-line tool `./fasttext` with `-O3 -march=native`.
 - `-march=native` makes the binary fast on this CPU; it may not run on older CPUs.
-- On x86 such a build is faster than the generic wheels. GlotLID v4 on one core: 3.2x faster than
+- On x86 such a build is faster than the generic wheels. GlotLID v4 on one core: 2.9x faster than
   official fastText, both built with `make opt`.
 - Plain `make` builds without `-O3`; `make debug` builds for a debugger.
 
